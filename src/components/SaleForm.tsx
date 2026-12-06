@@ -3,10 +3,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Camera, CheckCircle2, ChevronLeft, Clock, ImagePlus, Landmark, Loader2, Lock,
-  Phone, Search, ShoppingCart, Sparkles, Trash2, User, Wallet, XCircle, RefreshCcw, Plus,
+  Phone, Search, ShoppingCart, Sparkles, Trash2, User, Wallet, XCircle, RefreshCcw, RefreshCw, ArrowRightLeft, Plus,
   Crown, UserRound, ScanLine, ArrowLeft, Zap, Hand, Coins,
 } from "lucide-react";
-import { api, cachedApi, fileToDataUrl, fmtDate, daysLeft, waLink, fetchMe, getCached, getCachedMe, invalidateCache, formatSeatsCount, subscribeMe, updateCachedMe } from "@/lib/client";
+import { api, cachedApi, fileToDataUrl, fmtDate, daysLeft, openWhatsApp, fetchMe, getCached, getCachedMe, invalidateCache, formatSeatsCount, subscribeMe, updateCachedMe } from "@/lib/client";
 import { Badge, CopyBtn, PlatformLogo, Spinner, rentalBadge } from "@/components/ui";
 import { normalizeDeliveryMode } from "@/lib/delivery";
 
@@ -22,6 +22,9 @@ export default function SaleForm() {
   const [duration, setDuration] = useState(0); const [amount, setAmount] = useState("");
   const [accountType, setAccountType] = useState<"FULL" | "PROFILE">("PROFILE");
   const [selectedAccountId, setSelectedAccountId] = useState<number>(0);
+  // الاختيار اليدوي للبروفايل (بدون سحب تلقائي) + وضع التجديد
+  const [selectedProfileId, setSelectedProfileId] = useState<number>(0);
+  const [renewalMode, setRenewalMode] = useState<"SAME" | "MOVE">("SAME");
   
   // Payment Type: RECEIPT (Bank Transfer) or WALLET
   const [paymentType, setPaymentType] = useState<"RECEIPT" | "WALLET">("RECEIPT");
@@ -41,18 +44,11 @@ export default function SaleForm() {
   const fileRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
 
+  // تنظيف رقم هاتف أي دولة: يزيل المسافات والشرطات و + و00 في البداية — بدون أي قيود على دولة
   function formatPhoneInput(val: string): string {
-    const raw = val.replace(/[^\d+]/g, "");
-    const digits = val.replace(/\D/g, "");
-    if (digits.startsWith("967")) {
-      const rest = digits.slice(3);
-      if (rest.length <= 3) return `+967 ${rest}`;
-      if (rest.length <= 6) return `+967 ${rest.slice(0, 3)} ${rest.slice(3)}`;
-      return `+967 ${rest.slice(0, 3)} ${rest.slice(3, 6)} ${rest.slice(6, 9)}`;
-    }
-    if (digits.length <= 3) return digits;
-    if (digits.length <= 6) return `${digits.slice(0, 3)} ${digits.slice(3)}`;
-    return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
+    let p = val.replace(/\D/g, "");
+    if (p.startsWith("00")) p = p.slice(2);
+    return p;
   }
 
   useEffect(() => {
@@ -89,7 +85,8 @@ export default function SaleForm() {
   }, []);
 
   useEffect(() => {
-    const clean = phone.replace(/\D/g, "");
+    let clean = phone.replace(/\D/g, "");
+    if (clean.startsWith("00")) clean = clean.slice(2);
     if (clean.length < 7) { setLookup(null); return; }
     setLooking(true);
     const t = setTimeout(async () => {
@@ -104,7 +101,18 @@ export default function SaleForm() {
     return lookup.rentals.find((r: any) => r.platformId === platformId && r.status === "ACTIVE")
       || lookup.rentals.find((r: any) => r.platformId === platformId && r.status === "ENDED") || null;
   }, [lookup, platformId]);
-  const effectiveForceNew = deliverySource === "MANUAL" || forceNew || (!!renewable && !!renewable.accountType && renewable.accountType !== accountType);
+  // التصنيف الجديد: التصنيف نفسه لا يُجبر البيع أبداً على NEW — يُنشأ وضع تجديد صريح (SAME/MOVE)
+  const renewalActive = !!renewable && deliverySource === "AUTO";
+  // SAME فعّال فقط لاشتراك مرتبط بحساب (التسليم اليدوي بلا حساب يُجدَّد بإنشاء جديد مع اختيار يدوي)
+  const sameRenewalOk = renewalActive && renewalMode === "SAME" && !!renewable?.accountId;
+  const effectiveForceNew = deliverySource === "MANUAL" || forceNew || (!!renewable && !renewalActive && !!renewable.accountType && renewable.accountType !== accountType);
+
+  // قفل نوع الاشتراك على نوع الاشتراك الحالي عند التجديد على نفس الحساب (SAME)
+  useEffect(() => {
+    const lockType = renewalActive && renewalMode === "SAME" && renewable?.accountType ? renewable.accountType : null;
+    if (lockType && accountType !== lockType) setAccountType(lockType);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renewalActive, renewalMode, renewable]);
 
   useEffect(() => {
     const hinted = meta?.priceByType?.[platformId]?.[accountType];
@@ -113,11 +121,13 @@ export default function SaleForm() {
 
   useEffect(() => {
     if (!meta || !platformId) return;
+    // في وضع التجديد على نفس الحساب لا يُبدَّل النوع تلقائياً — النوع مقفل على الاشتراك الحالي
+    if (sameRenewalOk) return;
     const cur = meta.availabilityByType?.[platformId]?.[accountType]?.slots ?? 0;
     const otherType = accountType === "FULL" ? "PROFILE" : "FULL";
     const other = meta.availabilityByType?.[platformId]?.[otherType]?.slots ?? 0;
     if (cur === 0 && other > 0) setAccountType(otherType);
-  }, [meta, platformId, accountType]);
+  }, [meta, platformId, accountType, renewalActive, renewalMode]);
 
   const plat = meta?.platforms?.find((p: any) => p.id === platformId) || null;
   const deliveryMode = normalizeDeliveryMode(plat?.deliveryMode);
@@ -178,22 +188,45 @@ export default function SaleForm() {
       const availableForType = meta?.availabilityByType?.[platformId]?.[accountType]?.slots ?? 0;
       if (availableForType <= 0) return setErr(accountType === "PROFILE" ? "لا يوجد ملف / بروفايل متاح لهذه المنصة حالياً" : "لا يوجد حساب كامل متاح لهذه المنصة حالياً");
     }
+    // الاختيار اليدوي إلزامي: بيع/تجديد ببروفايل يتطلب تحديد البروفايل من القائمة (لا سحب تلقائي)
+    const isSameRenewal = sameRenewalOk;
+    const isMoveRenewal = renewalActive && renewalMode === "MOVE" && !!renewable;
+    if (accountType === "PROFILE" && deliverySource === "AUTO" && isInstant && !isSameRenewal) {
+      if (!selectedProfileId) return setErr("اختر البروفايل يدوياً من القائمة المتاحة أولاً (لا يوجد سحب تلقائي)");
+      if (isMoveRenewal && renewable?.profileId === selectedProfileId) return setErr("البروفايل المحدد هو نفس القديم — اختر بروفايلاً مختلفاً للنقل");
+    }
+    if (isMoveRenewal && accountType === "FULL") {
+      const fullAccounts: Array<{ id: number }> = meta?.availableAccountsByType?.[platformId]?.["FULL"] || [];
+      if (!fullAccounts.length) return setErr("لا يوجد حساب كامل متاح للنقل إليه حالياً");
+      if (!selectedAccountId && fullAccounts.length > 1) return setErr("اختر الحساب الجديد الذي سينتقل إليه الاشتراك");
+    }
+    if (isMoveRenewal && accountType === "PROFILE" && !selectedProfileId) {
+      return setErr("اختر البروفايل الجديد الذي سينتقل إليه الاشتراك");
+    }
 
     submittingRef.current = true;
     setBusy(true);
     try {
+      // في نقل التجديد (MOVE) يُحدَّد الحساب الهدف تلقائياً إن وُجد حساب واحد فقط متاح
+      const moveFullAccounts: Array<{ id: number }> = meta?.availableAccountsByType?.[platformId]?.["FULL"] || [];
+      const moveAccountId = selectedAccountId > 0 ? selectedAccountId : (isMoveRenewal && accountType === "FULL" && moveFullAccounts.length === 1 ? moveFullAccounts[0].id : 0);
       const d = await api("/api/sales", {
         method: "POST",
         body: JSON.stringify({
           platformId, durationDays: (isLinkMode && (!duration || duration < 1)) ? 0 : duration, customerName: name, customerPhone: phone,
           paymentType,
-          paymentMethodId: paymentType === "WALLET" ? null : bankId, 
-          transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : ref.trim(), 
+          paymentMethodId: paymentType === "WALLET" ? null : bankId,
+          transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : ref.trim(),
           amount: numericAmount,
-          receiptImageData: paymentType === "WALLET" ? null : receipt, 
-          mode: effectiveForceNew ? "NEW" : "AUTO", 
+          receiptImageData: paymentType === "WALLET" ? null : receipt,
+          mode: effectiveForceNew ? "NEW" : "AUTO",
           accountType,
-          accountId: deliverySource === "AUTO" && selectedAccountId > 0 ? selectedAccountId : undefined,
+          accountId: deliverySource === "AUTO" && selectedAccountId > 0 && !renewalActive ? selectedAccountId : undefined,
+          // الاختيار اليدوي للبروفايل + وضع التجديد (SAME = تمديد على نفس البروفايل، MOVE = نقل لبروفايل/حساب آخر)
+          profileId: accountType === "PROFILE" && deliverySource === "AUTO" && selectedProfileId > 0 && !isSameRenewal ? selectedProfileId : undefined,
+          renewalMode: isMoveRenewal ? "MOVE" : (isSameRenewal ? "SAME" : undefined),
+          newProfileId: isMoveRenewal && accountType === "PROFILE" && selectedProfileId > 0 ? selectedProfileId : undefined,
+          newAccountId: isMoveRenewal && accountType === "FULL" && moveAccountId > 0 ? moveAccountId : undefined,
           customerEmail: customerEmail.trim(), customerExtra: customerExtra.trim(),
           deliverySource,
           manualEmail: manualEmail.trim(), manualPassword, manualLink: manualLink.trim(),
@@ -222,7 +255,7 @@ export default function SaleForm() {
 
   function reset() {
     setResult(null); setPhone(""); setName(""); setLookup(null); setRef(""); setReceipt(""); 
-    setForceNew(false); setSelectedAccountId(0); setCustomerEmail(""); setCustomerExtra(""); setDeliverySource("AUTO"); 
+    setForceNew(false); setSelectedAccountId(0); setSelectedProfileId(0); setRenewalMode("SAME"); setCustomerEmail(""); setCustomerExtra(""); setDeliverySource("AUTO");
     setManualEmail(""); setManualPassword(""); setManualLink(""); setManualCode(""); setManualNote(""); 
     setManualProfileName(""); setManualPin("");
     setAmount(""); setDuration(0); setErr(""); setScan("idle"); setScanNote(""); 
@@ -273,9 +306,9 @@ export default function SaleForm() {
                   </div>
                 ))}
               </div>
-              <a href={waLink(result.customer.phone, result.whatsappMessage)} target="_blank" rel="noreferrer" className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
+              <button type="button" onClick={() => openWhatsApp(result.customer.phone, result.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
                 إرسال البيانات للعميل عبر واتساب
-              </a>
+              </button>
               <div className="flex justify-center"><CopyBtn text={result.whatsappMessage} label="نسخ رسالة الواتساب كاملة" /></div>
               <button onClick={reset} className="btn-primary w-full"><Plus size={18} /> عملية بيع جديدة</button>
             </div>
@@ -365,9 +398,9 @@ export default function SaleForm() {
 
                   {result.whatsappMessage && (
                     <div className="space-y-2 pt-1">
-                      <a href={waLink(result.customer.phone, result.whatsappMessage)} target="_blank" rel="noreferrer" className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
+                      <button type="button" onClick={() => openWhatsApp(result.customer.phone, result.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
                         إرسال البيانات للعميل عبر واتساب
-                      </a>
+                      </button>
                       <div className="flex justify-center"><CopyBtn text={result.whatsappMessage} label="نسخ رسالة الواتساب كاملة" /></div>
                     </div>
                   )}
@@ -435,7 +468,7 @@ export default function SaleForm() {
               const s = slots(p.id); const active = platformId === p.id;
               const pm = normalizeDeliveryMode(p.deliveryMode);
               return (
-                <button key={p.id} type="button" onClick={() => { setPlatformId(p.id); setSelectedAccountId(0); }}
+                <button key={p.id} type="button" onClick={() => { setPlatformId(p.id); setSelectedAccountId(0); setSelectedProfileId(0); }}
                   className={`choice ${active ? "choice-selected-blue" : ""} ${pm === "INSTANT_INVENTORY" && s === 0 ? "opacity-50" : ""}`}>
                   <div className="flex items-start justify-between gap-2">
                     <PlatformLogo src={p.imageUrl} name={p.name} color={p.color} size={64} />
@@ -477,7 +510,7 @@ export default function SaleForm() {
                 const remDays = info?.nextRemainingDays;
                 const active = accountType === opt.type;
                 return (
-                  <button key={opt.type} type="button" disabled={count <= 0} onClick={() => { setAccountType(opt.type); setSelectedAccountId(0); }}
+                  <button key={opt.type} type="button" disabled={count <= 0} onClick={() => { setAccountType(opt.type); setSelectedAccountId(0); setSelectedProfileId(0); }}
                     className={`choice ${active ? "choice-selected" : ""}`}>
                     <div className="flex items-start justify-between gap-3">
                       <div className="flex items-center gap-3">
@@ -505,6 +538,81 @@ export default function SaleForm() {
                 );
               })}
             </div>
+
+            {/* ===== وضع التجديد: بنفس الحساب/البروفايل أو نقل لآخر ===== */}
+            {renewalActive && (
+              <div className="mt-4 space-y-2">
+                <div className="flex items-center gap-2 text-sm font-black text-white">
+                  <RefreshCw size={15} className="text-amber-300" />
+                  هذا العميل لديه اشتراك سابق على نفس المنصة — اختر نوع التجديد
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <button type="button" onClick={() => setRenewalMode("SAME")}
+                    className={`choice ${renewalMode === "SAME" ? "choice-selected" : ""}`}>
+                    <div className="flex items-center gap-3">
+                      <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${renewalMode === "SAME" ? "bg-white/15" : "bg-amber-500/15 text-amber-300"}`}><RefreshCw size={19} /></div>
+                      <div className="text-right">
+                        <div className="text-sm font-black">تجديد على نفس الحساب والبروفايل</div>
+                        <p className="mt-0.5 text-[11px] font-semibold text-slate-400">تمديد المدة فقط — لا يُسحب أي بروفايل جديد</p>
+                      </div>
+                    </div>
+                  </button>
+                  <button type="button" onClick={() => setRenewalMode("MOVE")}
+                    className={`choice ${renewalMode === "MOVE" ? "choice-selected" : ""}`}>
+                    <div className="flex items-center gap-3">
+                      <div className={`flex h-10 w-10 items-center justify-center rounded-xl ${renewalMode === "MOVE" ? "bg-white/15" : "bg-sky-500/15 text-sky-300"}`}><ArrowRightLeft size={19} /></div>
+                      <div className="text-right">
+                        <div className="text-sm font-black">تجديد على حساب/بروفايل آخر</div>
+                        <p className="mt-0.5 text-[11px] font-semibold text-slate-400">يُحرَّر القديم تلقائياً ويُحجز الجديد للاشتراك نفسه</p>
+                      </div>
+                    </div>
+                  </button>
+                </div>
+                {renewalMode === "MOVE" && (
+                  <p className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2 text-[11px] font-bold text-amber-200">
+                    ⚠️ سيتم تحرير {renewable?.profileId ? `البروفايل ${renewable.profileNo ?? ""}` : "الحساب الحالي"} القديم وحجز ما تختاره من القائمة بالأسفل للاشتراك نفسه.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* ===== الاختيار اليدوي للبروفايل (بدون أي سحب تلقائي) ===== */}
+            {deliverySource === "AUTO" && accountType === "PROFILE" && !sameRenewalOk && (
+              <div className="mt-4 space-y-2">
+                <div className="flex items-center gap-2 text-sm font-black text-white">
+                  <UserRound size={15} className="text-[#63a8ff]" />
+                  اختر البروفايل يدوياً من القائمة المتاحة
+                </div>
+                <p className="text-[11px] font-semibold text-slate-400">لا يوجد سحب تلقائي — اختر البروفايل ومالكه قبل تأكيد العملية.</p>
+                {(() => {
+                  const opts = meta.availableProfilesByType?.[platformId] || [];
+                  if (!opts.length) {
+                    return <div className="rounded-xl border border-red-400/30 bg-red-500/10 px-4 py-3 text-xs font-bold text-red-300">لا توجد بروفايلات فارغة متاحة لهذه المنصة حالياً.</div>;
+                  }
+                  return (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      {opts.map((pf: any) => {
+                        const active = selectedProfileId === pf.profileId;
+                        return (
+                          <button key={pf.profileId} type="button" onClick={() => setSelectedProfileId(pf.profileId)}
+                            className={`choice ${active ? "choice-selected" : ""} !px-3.5 !py-2.5`}>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-right">
+                                <div className="text-[13px] font-black">
+                                  {pf.profileName ? `${pf.profileName} — ` : ""}بروفايل {pf.profileNo}
+                                </div>
+                                <div dir="ltr" className="mt-0.5 text-[11px] font-bold text-slate-400 text-left">{pf.accountLabel}</div>
+                              </div>
+                              {active && <CheckCircle2 size={17} className="shrink-0 text-emerald-400" />}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
 
             {deliverySource === "AUTO" && availableAccountsForChoice.length > 0 && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border border-sky-400/20 bg-sky-500/[.06] px-4 py-3 text-xs">

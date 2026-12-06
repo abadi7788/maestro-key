@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { Check, Copy, ExternalLink, KeyRound, Loader2, Lock, MessageCircle, Pencil, ReceiptText, RotateCcw, Search, ShieldAlert, Trash2, Undo2, X } from "lucide-react";
-import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, waLink, daysLeft, type Me } from "@/lib/client";
+import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, openWhatsApp, daysLeft, type Me } from "@/lib/client";
 import { isAdminRole } from "@/lib/roles";
 import { Badge, CopyBtn, Empty, Modal, PlatformLogo, ReceiptButton, Spinner, paymentBadge, rentalBadge } from "@/components/ui";
 
@@ -330,7 +330,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       <RotateCcw size={14} /> تعويض ببروفايل جديد
                     </button>
                   )}
-                  <a className="btn-ghost py-2 text-xs" target="_blank" rel="noreferrer" href={waLink(r.customerPhone, `مرحباً ${r.customerName}، معك متجر مايسترو كي بخصوص اشتراك ${r.platformName}.`)}><MessageCircle size={15} className="text-[#1fa855]" /> مراسلة العميل</a>
+                  <button type="button" className="btn-ghost py-2 text-xs" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName}، معك متجر مايسترو كي بخصوص اشتراك ${r.platformName}.`)}><MessageCircle size={15} className="text-[#1fa855]" /> مراسلة العميل</button>
                   {!isOneTime && (r.status === "ACTIVE" || r.status === "ENDED") && (
                     <Link href={`/sale?phone=${encodeURIComponent(r.customerPhone)}&platformId=${r.platformId}`} className="btn-ghost py-2 text-xs">↻ تسجيل تجديد لهذا العميل</Link>
                   )}
@@ -444,9 +444,9 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 ))}
               </>
             )}
-            <a href={waLink(credData.customerPhone, credData.whatsappMessage)} target="_blank" rel="noreferrer" className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
+            <button type="button" onClick={() => openWhatsApp(credData.customerPhone, credData.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
               <MessageCircle size={18} /> إرسال للعميل عبر واتساب
-            </a>
+            </button>
             <CopyBtn text={credData.whatsappMessage} label="نسخ رسالة الواتساب كاملة" />
             <p className="text-center text-[11px] text-slate-400">تم تسجيل عرض هذه البيانات في سجل التدقيق. لا تشاركها مع غير العميل.</p>
           </div>
@@ -515,14 +515,13 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
               </pre>
             </div>
 
-            <a
-              href={waLink(replaceResult.customerPhone, replaceResult.whatsappMessage)}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() => openWhatsApp(replaceResult.customerPhone, replaceResult.whatsappMessage)}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-black text-white shadow-lg transition hover:bg-[#178a45] active:scale-[.99]"
             >
               <MessageCircle size={18} /> إرسال رسالة التعويض للعميل عبر واتساب
-            </a>
+            </button>
 
             <button
               type="button"
@@ -654,7 +653,11 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
             </div>
             <div>
               <label className="label">رقم هاتف / واتساب العميل</label>
-              <input required dir="ltr" className="field" value={editForm.customerPhone} onChange={(e) => setEditForm({ ...editForm, customerPhone: e.target.value })} />
+              <input required dir="ltr" className="field" value={editForm.customerPhone} placeholder="أي رقم دولي — يُنظَّف تلقائياً (بدون + أو 00)" onChange={(e) => {
+                let p = e.target.value.replace(/\D/g, "");
+                if (p.startsWith("00")) p = p.slice(2);
+                setEditForm({ ...editForm, customerPhone: p });
+              }} />
             </div>
             <div>
               <label className="label">المنصة</label>

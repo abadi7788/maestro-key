@@ -1,7 +1,8 @@
 import { db } from "@/db";
 import { platforms, paymentMethods, accounts, profiles } from "@/db/schema";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { requireUser } from "@/lib/auth";
+import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
 import { ALLOWED_DURATIONS } from "@/lib/constants";
 
@@ -14,15 +15,29 @@ export type SafeInventoryAccountOption = {
   remainingDays: number | null;
   salePrice: number | null;
   deliveryKind: string;
+  /** الإيميل يظهر للمدير فقط لاختيار البروفايل يدوياً — لا كلمات مرور أبداً هنا */
+  email?: string | null;
 };
 
-/** Platforms + banks + durations + availability COUNTS & remaining days only (safe for employees: no emails/passwords). */
+export type AvailableProfileOption = {
+  profileId: number;
+  accountId: number;
+  platformId: number;
+  profileNo: number;
+  profileName: string | null;
+  /** الإيميل يظهر للمدير فقط — الموظف يرى رقم الحساب بدلاً منه */
+  accountEmail: string | null;
+  accountLabel: string;
+};
+
+/** Platforms + banks + durations + availability COUNTS & remaining days only (safe for employees: no passwords; emails for admin manual selection only). */
 export async function GET() {
   try {
     await ensureSeeded();
-    await requireUser();
+    const user = await requireUser();
+    const isAdmin = isAdminRole(user.role);
 
-    const [plats, banks, accs, availProfs] = await Promise.all([
+    const [plats, banks, accs, availProfs, availProfileRows] = await Promise.all([
       db.select().from(platforms).where(eq(platforms.isActive, true)).orderBy(platforms.id),
       db.select().from(paymentMethods).where(eq(paymentMethods.isActive, true)).orderBy(paymentMethods.id),
       db
@@ -36,11 +51,28 @@ export async function GET() {
           maxUses: accounts.maxUses,
           usedCount: accounts.usedCount,
           salePrice: accounts.salePrice,
+          email: accounts.email,
         })
         .from(accounts)
         .where(eq(accounts.isDeleted, false))
         .orderBy(asc(accounts.expiryDate), asc(accounts.id)),
       db.select({ accountId: profiles.accountId }).from(profiles).where(eq(profiles.status, "AVAILABLE")),
+      db
+        .select({
+          profileId: profiles.id,
+          accountId: profiles.accountId,
+          profileNo: profiles.profileNo,
+          profileName: profiles.profileName,
+          platformId: accounts.platformId,
+          accountEmail: accounts.email,
+          accountStatus: accounts.status,
+          accountExpiry: accounts.expiryDate,
+          accountDeleted: accounts.isDeleted,
+        })
+        .from(profiles)
+        .innerJoin(accounts, eq(profiles.accountId, accounts.id))
+        .where(and(eq(profiles.status, "AVAILABLE"), eq(profiles.isOccupied, false)))
+        .orderBy(asc(accounts.platformId), asc(accounts.id), asc(profiles.profileNo)),
     ]);
 
     const availCountByAcc = new Map<number, number>();
@@ -121,11 +153,36 @@ export async function GET() {
           remainingDays,
           salePrice: acc.salePrice ?? null,
           deliveryKind: acc.deliveryKind || "CREDENTIALS",
+          email: isAdmin ? (acc.email ?? null) : null,
         });
 
         if (!priceByType[acc.platformId]) priceByType[acc.platformId] = { FULL: null, PROFILE: null };
         if (acc.salePrice && !priceByType[acc.platformId][key]) priceByType[acc.platformId][key] = acc.salePrice;
       }
+    }
+
+    // قائمة البروفايلات المتاحة يدوياً (فارغة فقط) لاختيار المدير في نموذج البيع/التجديد
+    const availableProfilesByType: Record<number, AvailableProfileOption[]> = {};
+    const accMetaById = new Map(accs.map((a) => [a.id, a]));
+    for (const p of availProfileRows) {
+      const acc = accMetaById.get(p.accountId);
+      if (!acc) continue;
+      if (p.accountDeleted) continue;
+      if (acc.status === "NEEDS_PASSWORD_CHANGE") continue;
+      if (acc.expiryDate && new Date(acc.expiryDate).getTime() <= nowMs) continue;
+      if (acc.maxUses != null && (acc.usedCount ?? 0) >= acc.maxUses) continue;
+
+      const option: AvailableProfileOption = {
+        profileId: p.profileId,
+        accountId: p.accountId,
+        platformId: p.platformId,
+        profileNo: p.profileNo,
+        profileName: p.profileName,
+        accountEmail: isAdmin ? (p.accountEmail ?? null) : null,
+        accountLabel: isAdmin ? (p.accountEmail || `حساب #${p.accountId}`) : `حساب #${p.accountId}`,
+      };
+      if (!availableProfilesByType[p.platformId]) availableProfilesByType[p.platformId] = [];
+      availableProfilesByType[p.platformId].push(option);
     }
 
     return Response.json(
@@ -136,6 +193,7 @@ export async function GET() {
         availability,
         availabilityByType,
         availableAccountsByType,
+        availableProfilesByType,
         priceByType,
       },
       { headers: { "Cache-Control": "no-store" } }
