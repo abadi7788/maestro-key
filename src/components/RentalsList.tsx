@@ -29,7 +29,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
   const [replaceBusy, setReplaceBusy] = useState(false);
   const [replaceErr, setReplaceErr] = useState("");
 
-  // Edit rental modal
+  // Edit rental modal (تعديل الاشتراك — تاريخ/وقت حر + تغيير الملف/الحساب)
   const [editingRental, setEditingRental] = useState<any>(null);
   const [editForm, setEditForm] = useState({
     customerName: "",
@@ -39,7 +39,10 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
     isLifetime: false,
     customerEmail: "",
     customerExtra: "",
+    newProfileId: 0,
+    newAccountId: 0,
   });
+  const [editMeta, setEditMeta] = useState<any>(null);
   const [editBusy, setEditBusy] = useState(false);
   const [editErr, setEditErr] = useState("");
 
@@ -58,15 +61,27 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
   function openEditModal(r: any) {
     setEditingRental(r);
     setEditErr("");
+    // تاريخ الانتهاء بصيغة datetime-local بالتوقيت المحلي (تعديل حر بالتاريخ والوقت)
+    let endLocal = "";
+    if (r.endDate) {
+      const d = new Date(r.endDate);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      endLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
     setEditForm({
       customerName: r.customerName || "",
       customerPhone: r.customerPhone || "",
       platformId: r.platformId || 0,
-      endDate: r.endDate ? new Date(r.endDate).toISOString().split("T")[0] : "",
+      endDate: endLocal,
       isLifetime: Boolean(r.isLifetime),
       customerEmail: r.customerEmail || "",
       customerExtra: r.customerExtra || "",
+      newProfileId: 0,
+      newAccountId: 0,
     });
+    // قوائم البروفايلات/الحسابات المتاحة لاختيار تغيير الملف (للمدير)
+    setEditMeta(null);
+    cachedApi("/api/meta").then((m: any) => setEditMeta(m)).catch(() => setEditMeta(null));
   }
 
   function openRollbackModal(r: any) {
@@ -344,7 +359,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                         onClick={() => openEditModal(r)}
                         className="inline-flex items-center gap-1 rounded-xl bg-white/10 px-3 py-2 text-xs font-black text-slate-200 transition hover:bg-white/15"
                       >
-                        <Pencil size={13} className="text-amber-400" /> تعديل البيانات
+                        <Pencil size={13} className="text-amber-400" /> {r.status === "ACTIVE" ? "تعديل الاشتراك" : "تعديل البيانات"}
                       </button>
                       {r.status !== "REFUNDED" && r.status !== "REJECTED" && (
                         <button
@@ -583,8 +598,8 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
         )}
       </Modal>
 
-      {/* مودال تعديل بيانات الاشتراك */}
-      <Modal open={!!editingRental} onClose={() => setEditingRental(null)} title="✏️ تعديل بيانات الاشتراك">
+      {/* مودال تعديل الاشتراك — تاريخ/وقت الانتهاء يدوياً + تغيير الملف/الحساب بلا خصم */}
+      <Modal open={!!editingRental} onClose={() => setEditingRental(null)} title="✏️ تعديل الاشتراك">
         {editingRental && (
           <form
             onSubmit={async (e) => {
@@ -614,7 +629,8 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 setCached(currentUrl, { rentals: next, platforms: platformsList });
               }
               setEditingRental(null);
-              setMsg("✓ تم حفظ تعديلات الاشتراك بنجاح");
+              const didSwap = snapshotForm.newProfileId > 0 || snapshotForm.newAccountId > 0;
+              setMsg(didSwap ? "✓ تم حفظ التعديلات وتحويل الملف/الحساب — بدون أي خصم جديد" : "✓ تم حفظ تعديلات الاشتراك بنجاح");
 
               try {
                 await api("/api/actions", {
@@ -629,6 +645,9 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     isLifetime: snapshotForm.isLifetime,
                     customerEmail: snapshotForm.customerEmail,
                     customerExtra: snapshotForm.customerExtra,
+                    // تغيير الملف/الحساب: تحرير القديم وحجز الجديد بلا أي خصم
+                    newProfileId: snapshotForm.newProfileId > 0 ? snapshotForm.newProfileId : undefined,
+                    newAccountId: snapshotForm.newAccountId > 0 ? snapshotForm.newAccountId : undefined,
                   }),
                 });
                 invalidateCache("/api/admin-data");
@@ -678,15 +697,46 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 اشتراك دائم / مدى الحياة (Lifetime — بدون عداد انتهاء)
               </label>
               {!editForm.isLifetime && (
-                <div>
-                  <label className="label">تاريخ الانتهاء</label>
+                <div className="space-y-2">
+                  <label className="label">تاريخ الانتهاء والوقت (تعديل يدوي بكل حرية)</label>
                   <input
-                    type="date"
+                    type="datetime-local"
                     required
                     className="field"
                     value={editForm.endDate}
                     onChange={(e) => setEditForm({ ...editForm, endDate: e.target.value })}
                   />
+                  {/* تعيين سريع بعدد الأيام من الآن */}
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      placeholder="أو: عدد أيام جديدة من الآن"
+                      className="field flex-1"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const input = e.target as HTMLInputElement;
+                          const n = Number(input.value);
+                          if (n >= 1) {
+                            const d = new Date(Date.now() + n * 86400000);
+                            const pad = (x: number) => String(x).padStart(2, "0");
+                            setEditForm({
+                              ...editForm,
+                              endDate: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`,
+                            });
+                            input.value = "";
+                          }
+                        }
+                      }}
+                    />
+                    <span className="text-[11px] font-bold text-slate-400">Enter</span>
+                  </div>
+                  {editingRental.endDate && (
+                    <div className="text-[11px] font-bold text-slate-400">
+                      الانتهاء الحالي: {fmtDateTime(editingRental.endDate)} — المتبقي: {daysLeft(editingRental.endDate)} يوم
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -698,6 +748,58 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
               <label className="label">ملاحظات إضافية (اختياري)</label>
               <input className="field" value={editForm.customerExtra} onChange={(e) => setEditForm({ ...editForm, customerExtra: e.target.value })} />
             </div>
+
+            {/* تغيير الملف/الحساب — تحرير القديم وحجز الجديد بلا أي خصم جديد */}
+            <div className="space-y-2 rounded-xl border border-emerald-500/25 bg-emerald-500/[.06] p-3">
+              <div className="text-xs font-black text-emerald-300">تغيير الملف / الحساب (اختياري — بدون خصم جديد)</div>
+              <div className="text-[11px] font-semibold text-slate-400">
+                الحالي: {editingRental.profileId ? `بروفايل #${editingRental.profileNo ?? "?"}` : "حساب كامل"}
+                {editingRental.accountEmail ? ` — ${editingRental.accountEmail}` : ""}
+              </div>
+              {editingRental.profileId ? (
+                <div>
+                  <label className="label">الانتقال إلى بروفايل فارغ آخر (يغيّر رقم الملف والإيميل معاً)</label>
+                  <select
+                    className="field"
+                    value={editForm.newProfileId}
+                    onChange={(e) => setEditForm({ ...editForm, newProfileId: Number(e.target.value), newAccountId: 0 })}
+                  >
+                    <option value={0}>— بدون تغيير (اترك الملف الحالي) —</option>
+                    {(editMeta?.availableProfilesByType?.[editForm.platformId] || []).map((pf: any) => (
+                      <option key={pf.profileId} value={pf.profileId}>
+                        بروفايل #{pf.profileNo} — {pf.accountEmail || pf.accountLabel || `حساب #${pf.accountId}`}
+                      </option>
+                    ))}
+                  </select>
+                  {(editMeta?.availableProfilesByType?.[editForm.platformId] || []).length === 0 && (
+                    <div className="mt-1 text-[11px] font-bold text-amber-300">لا يوجد بروفايلات فارغة متاحة لهذه المنصة حالياً</div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <label className="label">الانتقال إلى حساب كامل آخر (يغيّر الإيميل)</label>
+                  <select
+                    className="field"
+                    value={editForm.newAccountId}
+                    onChange={(e) => setEditForm({ ...editForm, newAccountId: Number(e.target.value), newProfileId: 0 })}
+                  >
+                    <option value={0}>— بدون تغيير (اترك الحساب الحالي) —</option>
+                    {(editMeta?.availableAccountsByType?.[editForm.platformId]?.FULL || []).map((a: any) => (
+                      <option key={a.id} value={a.id}>{a.email || `حساب #${a.id}`}</option>
+                    ))}
+                  </select>
+                  {(editMeta?.availableAccountsByType?.[editForm.platformId]?.FULL || []).length === 0 && (
+                    <div className="mt-1 text-[11px] font-bold text-amber-300">لا يوجد حسابات كاملة فارغة متاحة لهذه المنصة حالياً</div>
+                  )}
+                </div>
+              )}
+              {(editForm.newProfileId > 0 || editForm.newAccountId > 0) && (
+                <div className="text-[11px] font-bold text-emerald-200">
+                  ✓ عند الحفظ: يُحرَّر الملف/الحساب القديم تلقائياً ويُحجز الجديد — بدون أي خصم جديد على العميل أو الموظف.
+                </div>
+              )}
+            </div>
+
             <div className="flex gap-2 pt-2">
               <button type="submit" disabled={editBusy} className="btn-gold flex-1 py-2.5 text-xs font-bold">
                 {editBusy ? "جارِ الحفظ..." : "حفظ التعديلات"}
@@ -715,7 +817,16 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
         {rollbackRental && (
           <div className="space-y-4">
             <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs font-semibold leading-relaxed text-amber-200">
-              سيتم إلغاء تفعيل هذا الاشتراك للعميل (<b>{rollbackRental.customerName}</b>) في المنصة (<b>{rollbackRental.platformName}</b>).
+              <div className="mb-2 space-y-1">
+                <div>المشترك: <b className="text-white">{rollbackRental.customerName}</b> — المنصة (<b>{rollbackRental.platformName}</b>)</div>
+                {rollbackRental.profileNo != null && (
+                  <div>رقم الملف: <b className="text-white">#{rollbackRental.profileNo}</b></div>
+                )}
+                {rollbackRental.accountEmail && (
+                  <div dir="ltr" className="text-left">الإيميل: <b className="text-white">{rollbackRental.accountEmail}</b></div>
+                )}
+              </div>
+              <b className="text-white">هل أنت متأكد من استرجاع هذا الملف وتحريره؟</b>
               <br />
               <b>النتيجة:</b> يعود الحساب أو البروفايل تلقائياً إلى حالة <b>«متاح للبيع»</b> في المخزون، ويتم تسوية السجل المالي وإرجاع الرصيد للمحفظة إذا كان مدفوعاً بالمحفظة.
             </div>
@@ -793,7 +904,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 }}
                 className="btn-danger flex-1 py-2.5 text-xs font-bold"
               >
-                {rollbackBusy ? "جارِ الاسترجاع..." : "تأكيد الاسترجاع وتحرير المخزون"}
+                {rollbackBusy ? "جارِ الاسترجاع..." : "تأكيد الاسترجاع"}
               </button>
               <button type="button" onClick={() => setRollbackRental(null)} className="btn-ghost py-2.5 text-xs">
                 إلغاء

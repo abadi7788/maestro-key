@@ -26,8 +26,27 @@ export default function SaleForm() {
   const [selectedProfileId, setSelectedProfileId] = useState<number>(0);
   const [renewalMode, setRenewalMode] = useState<"SAME" | "MOVE">("SAME");
   
-  // Payment Type: RECEIPT (Bank Transfer) or WALLET
-  const [paymentType, setPaymentType] = useState<"RECEIPT" | "WALLET">("RECEIPT");
+  // Payment Type: RECEIPT (Bank Transfer) | WALLET | CREDIT (بيع آجل — الدفع لاحقاً)
+  const [paymentType, setPaymentType] = useState<"RECEIPT" | "WALLET" | "CREDIT">("RECEIPT");
+  // صلاحيات طرق البيع لكل موظف (المدير يرى كل الطرق دائماً)
+  const isAdminSale = me?.role === "ADMIN";
+  const canBank = !me || isAdminSale || me.allowBankSale !== false;
+  const canWallet = !me || isAdminSale || me.allowWalletSale !== false;
+  const canCredit = !!me && (isAdminSale || me.allowCreditSale === true);
+
+  useEffect(() => {
+    // إن أُغلقت الطريقة المختارة لصلاحية الموظف، انتقل تلقائياً لأول طريقة متاحة
+    if (paymentType === "RECEIPT" && !canBank) {
+      if (canWallet) setPaymentType("WALLET");
+      else if (canCredit) setPaymentType("CREDIT");
+    } else if (paymentType === "WALLET" && !canWallet) {
+      if (canBank) setPaymentType("RECEIPT");
+      else if (canCredit) setPaymentType("CREDIT");
+    } else if (paymentType === "CREDIT" && !canCredit) {
+      if (canBank) setPaymentType("RECEIPT");
+      else if (canWallet) setPaymentType("WALLET");
+    }
+  }, [paymentType, canBank, canWallet, canCredit]);
   const [bankId, setBankId] = useState<number>(() => initialMeta?.paymentMethods?.[0]?.id || 0); const [ref, setRef] = useState("");
   const [receipt, setReceipt] = useState(""); const [forceNew, setForceNew] = useState(false);
   const [customerEmail, setCustomerEmail] = useState(""); const [customerExtra, setCustomerExtra] = useState("");
@@ -174,6 +193,9 @@ export default function SaleForm() {
       const walletBal = Number(me?.walletBalance || 0);
       if (numericAmount <= 0) return setErr("حدد مبلغ الطلب أولاً للخصم من المحفظة");
       if (walletBal < numericAmount) return setErr(`رصيد محفظتك غير كافٍ (${walletBal.toLocaleString()} ر.ي) والمطلوب (${numericAmount.toLocaleString()} ر.ي)`);
+    } else if (paymentType === "CREDIT") {
+      // بيع آجل: لا سند ولا بنك — يُسلَّم فوراً ويسجَّل بانتظار سداد المدير
+      if (numericAmount <= 0) return setErr("حدد مبلغ البيع الآجل");
     } else {
       if (!bankId || !ref.trim()) return setErr("اختر البنك وأدخل رقم العملية");
       if (!receipt) return setErr("📸 إرفاق صورة السند إلزامي قبل سحب الاشتراك");
@@ -215,10 +237,10 @@ export default function SaleForm() {
         body: JSON.stringify({
           platformId, durationDays: (isLinkMode && (!duration || duration < 1)) ? 0 : duration, customerName: name, customerPhone: phone,
           paymentType,
-          paymentMethodId: paymentType === "WALLET" ? null : bankId,
-          transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : ref.trim(),
+          paymentMethodId: paymentType === "WALLET" || paymentType === "CREDIT" ? null : bankId,
+          transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : paymentType === "CREDIT" ? "" : ref.trim(),
           amount: numericAmount,
-          receiptImageData: paymentType === "WALLET" ? null : receipt,
+          receiptImageData: paymentType === "WALLET" || paymentType === "CREDIT" ? null : receipt,
           mode: effectiveForceNew ? "NEW" : "AUTO",
           accountType,
           accountId: deliverySource === "AUTO" && selectedAccountId > 0 && !renewalActive ? selectedAccountId : undefined,
@@ -327,7 +349,7 @@ export default function SaleForm() {
               </div>
             </div>
             <h2 className="mt-5 text-3xl font-black tracking-tight text-white">
-              {paymentType === "WALLET" ? "تم تأكيد وسحب الطلب بنجاح" : "تم إرسال الطلب إلى المدير"}
+              {paymentType === "WALLET" ? "تم تأكيد وسحب الطلب بنجاح" : paymentType === "CREDIT" ? "تم التسليم — العملية بانتظار سداد المدير" : "تم إرسال الطلب إلى المدير"}
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm font-semibold leading-relaxed text-slate-300">{result.message}</p>
           </div>
@@ -346,13 +368,21 @@ export default function SaleForm() {
             </div>
 
             <div className="relative rounded-2xl border border-white/15 bg-gradient-to-br from-white/[.06] to-white/[.02] p-6 text-center">
-              {paymentType === "WALLET" ? (
+              {paymentType !== "RECEIPT" ? (
                 <div className="space-y-4 text-right">
                   <div className="flex items-center gap-3 rounded-2xl bg-emerald-500/10 p-3 text-emerald-300 border border-emerald-500/20">
                     <CheckCircle2 size={24} className="shrink-0 text-emerald-400" />
                     <div>
-                      <div className="text-sm font-black text-white">تم الخصم المباشر من المحفظة واعتماد الاشتراك فوراً</div>
-                      <div className="text-xs text-slate-300">تم سحب الحساب بنجاح. يمكنك إرسال البيانات للعميل مباشرة أو نسخها.</div>
+                      <div className="text-sm font-black text-white">
+                        {paymentType === "CREDIT"
+                          ? "تم تسليم الاشتراك فوراً — عملية بيع آجل بانتظار سداد المدير"
+                          : "تم الخصم المباشر من المحفظة واعتماد الاشتراك فوراً"}
+                      </div>
+                      <div className="text-xs text-slate-300">
+                        {paymentType === "CREDIT"
+                          ? "سُجِّلت العملية في «المبيعات الآجلة» — أرسل البيانات للعميل مباشرة."
+                          : "تم سحب الحساب بنجاح. يمكنك إرسال البيانات للعميل مباشرة أو نسخها."}
+                      </div>
                     </div>
                   </div>
 
@@ -877,8 +907,9 @@ export default function SaleForm() {
         </div>
 
         <div className="space-y-5 p-6">
-          {/* تبديل طريقة الدفع */}
-          <div className="grid grid-cols-2 gap-3">
+          {/* تبديل طريقة الدفع — يظهر فقط حسب صلاحيات الموظف المفعلة */}
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            {canBank && (
             <button
               type="button"
               onClick={() => setPaymentType("RECEIPT")}
@@ -892,7 +923,9 @@ export default function SaleForm() {
                 </div>
               </div>
             </button>
+            )}
 
+            {canWallet && (
             <button
               type="button"
               onClick={() => setPaymentType("WALLET")}
@@ -908,6 +941,23 @@ export default function SaleForm() {
                 </div>
               </div>
             </button>
+            )}
+
+            {canCredit && (
+            <button
+              type="button"
+              onClick={() => setPaymentType("CREDIT")}
+              className={`choice ${paymentType === "CREDIT" ? "choice-selected" : ""}`}
+            >
+              <div className="flex items-center gap-2.5">
+                <Clock size={20} className={paymentType === "CREDIT" ? "text-white" : "text-purple-400"} />
+                <div className="text-right">
+                  <div className="text-[13px] font-black">بيع آجل (الدفع لاحقاً)</div>
+                  <div className="text-[11px] text-purple-300">تسليم فوري — بانتظار سداد المدير</div>
+                </div>
+              </div>
+            </button>
+            )}
           </div>
 
           {paymentType === "WALLET" ? (
@@ -918,6 +968,19 @@ export default function SaleForm() {
                   <div className="text-xs text-slate-300 mt-0.5">سيتم خصم {Number(amount || 0).toLocaleString()} ر.ي فوراً واعتماد الحساب تلقائياً.</div>
                 </div>
                 <Coins size={28} className="text-amber-400" />
+              </div>
+            </div>
+          ) : paymentType === "CREDIT" ? (
+            <div className="pop-in rounded-2xl border border-purple-400/30 bg-purple-500/10 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-black text-purple-200">البيع الآجل (الدفع لاحقاً)</div>
+                  <div className="text-xs text-slate-300 mt-0.5">
+                    يُسلَّم الملف/الحساب للعميل فوراً الآن، وتُسجَّل العملية في «المبيعات الآجلة» بحالة
+                    <b className="text-purple-200"> بانتظار السداد / تأكيد المدير</b> — لا حاجة لسند أو بنك.
+                  </div>
+                </div>
+                <Clock size={28} className="text-purple-300" />
               </div>
             </div>
           ) : (
@@ -1008,7 +1071,7 @@ export default function SaleForm() {
           className="relative flex w-full items-center justify-center gap-3 rounded-[14px] bg-gradient-to-l from-[#63a8ff] to-[#2f7bff] px-6 py-5 text-lg font-black text-white shadow-[0_8px_28px_rgba(255,255,255,.15)] transition hover:brightness-110 active:scale-[.99] disabled:opacity-60 disabled:cursor-not-allowed">
           {busy ? <Loader2 size={22} className="animate-spin text-white" /> : <ShoppingCart size={22} className="text-white" />}
           <span>
-            {busy ? "جارٍ تأكيد الطلب وحفظ العملية فوراً…" : paymentType === "WALLET" ? "خصم من المحفظة وتأكيد الطلب فوراً" : (renewable && !effectiveForceNew ? "إرسال طلب التجديد والسند للمدير" : "إرسال الطلب والسند للمدير")}
+            {busy ? "جارٍ تأكيد الطلب وحفظ العملية فوراً…" : paymentType === "WALLET" ? "خصم من المحفظة وتأكيد الطلب فوراً" : paymentType === "CREDIT" ? "بيع آجل — تسليم فوري وانتظار سداد المدير" : (renewable && !effectiveForceNew ? "إرسال طلب التجديد والسند للمدير" : "إرسال الطلب والسند للمدير")}
           </span>
           {!busy && <ChevronLeft size={22} className="text-white" />}
         </button>

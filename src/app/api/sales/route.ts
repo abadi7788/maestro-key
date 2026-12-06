@@ -3,6 +3,7 @@ import { accounts, profiles, customers, rentals, payments, platforms, walletBala
 import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { deductFromWallet, refundToWallet } from "@/lib/wallet";
 import { requireUser, audit, jsonError } from "@/lib/auth";
+import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
 import { encryptText, decryptText, hashText } from "@/lib/crypto";
 import { ALLOWED_DURATIONS, addDays, cleanPhone, phoneVariants, formatDate, renderTemplate } from "@/lib/constants";
@@ -54,11 +55,15 @@ export async function POST(req: Request) {
     const platformId = Number(b.platformId);
     const preferredAccountId = Number(b.accountId || 0) || (b.renewalMode === "MOVE" ? Number(b.newAccountId || 0) : 0);
     const durationDays = Number(b.durationDays);
-    const paymentType = b.paymentType === "WALLET" ? "WALLET" : "RECEIPT";
-    const paymentMethodId = paymentType === "WALLET" ? null : Number(b.paymentMethodId);
-    const transactionRef = paymentType === "WALLET" ? (b.transactionRef || `WALLET-${Date.now().toString().slice(-6)}`) : String(b.transactionRef || "").trim();
+    const paymentType = b.paymentType === "WALLET" ? "WALLET" : b.paymentType === "CREDIT" ? "CREDIT" : "RECEIPT";
+    const paymentMethodId = paymentType === "WALLET" || paymentType === "CREDIT" ? null : Number(b.paymentMethodId);
+    const transactionRef = paymentType === "WALLET"
+      ? (b.transactionRef || `WALLET-${Date.now().toString().slice(-6)}`)
+      : paymentType === "CREDIT"
+        ? String(b.transactionRef || "").trim() || `CREDIT-${Date.now().toString().slice(-9)}`
+        : String(b.transactionRef || "").trim();
     const amount = Number(b.amount || 0);
-    const receipt: string = paymentType === "WALLET" ? "" : String(b.receiptImageData || "");
+    const receipt: string = paymentType === "WALLET" || paymentType === "CREDIT" ? "" : String(b.receiptImageData || "");
     const customerName = String(b.customerName || "").trim();
     const customerPhone = cleanPhone(String(b.customerPhone || ""));
     const forceNew = b.mode === "NEW" || (preferredAccountId > 0 && b.renewalMode !== "MOVE");
@@ -85,6 +90,19 @@ export async function POST(req: Request) {
     if (!Number.isFinite(amount) || amount <= 0) return jsonError("أدخل سعر الاشتراك يدوياً");
     if (customerPhone.length < 7) return jsonError("أدخل رقم واتساب العميل بشكل صحيح");
 
+    // ---------- صلاحيات طرق البيع لكل موظف (المدير لا يُقيَّد) ----------
+    if (!isAdminRole(user.role)) {
+      if (paymentType === "RECEIPT" && user.allowBankSale === false) {
+        return jsonError("البيع عبر السند البنكي غير مفعل لحسابك — راجع المدير", 403);
+      }
+      if (paymentType === "WALLET" && user.allowWalletSale === false) {
+        return jsonError("البيع من المحفظة غير مفعل لحسابك — راجع المدير", 403);
+      }
+      if (paymentType === "CREDIT" && user.allowCreditSale !== true) {
+        return jsonError("البيع الآجل غير مفعل لحسابك — راجع المدير لتفعيله", 403);
+      }
+    }
+
     if (paymentType === "WALLET") {
       // التحقق المسبق من توفر رصيد كافٍ في المحفظة دون الخصم قبل الأوان
       const [balRow] = await db
@@ -99,6 +117,11 @@ export async function POST(req: Request) {
           400
         );
       }
+    } else if (paymentType === "CREDIT") {
+      // بيع آجل: لا سند ولا بنك — يُسلَّم فوراً ويبقى معلّقاً حتى يؤكد المدير السداد
+      const dupCredit = await db.select({ id: payments.id }).from(payments)
+        .where(eq(payments.transactionRef, transactionRef)).limit(1);
+      if (dupCredit.length) return jsonError("رقم العملية الآجلة مُستخدم سابقاً", 409);
     } else {
       if (!paymentMethodId || !transactionRef) return jsonError("يجب اختيار البنك وإدخال رقم العملية لإتمام العملية");
       if (!receipt || !receipt.startsWith("data:image")) return jsonError("إرفاق صورة السند إلزامي — صوّر السند أو ارفعه من الألبوم");
@@ -222,6 +245,7 @@ export async function POST(req: Request) {
         receiptImageData: uploadedReceipt, 
         receiptHash: receiptHashValue,
         status: paymentStatus, 
+        isCredit: paymentType === "CREDIT",
         reviewedBy: paymentType === "WALLET" ? user.id : null,
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 
@@ -294,6 +318,7 @@ export async function POST(req: Request) {
         receiptImageData: uploadedReceipt, 
         receiptHash: receiptHashValue,
         status: paymentStatus, 
+        isCredit: paymentType === "CREDIT",
         durationDays: days, 
         createdBy: user.id,
       });
@@ -325,7 +350,8 @@ export async function POST(req: Request) {
       
       let deliveredData: any = null;
       let waMessage = "";
-      if (paymentType === "WALLET") {
+      // التسليم الفوري: المحفظة والبيع الآجل (السند البنكي يبقى مقفلاً حتى يؤكد المدير)
+      if (paymentType === "WALLET" || paymentType === "CREDIT") {
         const password = acc.passwordEncrypted ? decryptText(acc.passwordEncrypted) : "";
         const code = acc.licenseKeyEncrypted ? decryptText(acc.licenseKeyEncrypted) : "";
         const pin = prof?.pin || (acc.type === "FULL" ? "" : acc.pin) || "";
@@ -361,15 +387,17 @@ export async function POST(req: Request) {
       triggerAutoTelegramBackupIfDue("نسخة احتياطية تلقائية كل 12 ساعة (بعد عملية بيع/تجديد)");
       return Response.json({
         ok: true, rentalId, isRenewal,
-        message: paymentType === "WALLET" 
-          ? "تم الخصم من المحفظة واعتماد الاشتراك فوراً بنجاح!" 
-          : (isRenewal ? "تم استلام طلب التجديد والسند — بانتظار مراجعة المدير." : "تم استلام طلب الاشتراك والسند — بانتظار مراجعة المدير."),
+        message: paymentType === "WALLET"
+          ? "تم الخصم من المحفظة واعتماد الاشتراك فوراً بنجاح!"
+          : paymentType === "CREDIT"
+            ? "تم تسليم الاشتراك فوراً — العملية مسجَّلة كبيع آجل بانتظار سداد المدير."
+            : (isRenewal ? "تم استلام طلب التجديد والسند — بانتظار مراجعة المدير." : "تم استلام طلب الاشتراك والسند — بانتظار مراجعة المدير."),
         customer: { name: customer.name, phone: customer.phone },
         platformName: platform.name,
         accountType: acc.type === "FULL" ? "FULL" : "PROFILE",
         accountDeliveryKind: accKind,
         durationDays: days, isLifetime: lifetime, deliveryMode: mode,
-        pendingReview: paymentType !== "WALLET",
+        pendingReview: paymentType === "RECEIPT",
         accountLabel: profileLabel,
         endDate: endDate.toISOString(),
         paymentStatus,
@@ -479,6 +507,7 @@ export async function POST(req: Request) {
             receiptImageData: uploadedReceipt,
             receiptHash: receiptHashValue,
             status: paymentStatus,
+            isCredit: paymentType === "CREDIT",
             isExtension: true,
             durationDays: days,
             previousEndDate: renewable.endDate,
@@ -575,9 +604,10 @@ export async function POST(req: Request) {
             receiptImageData: uploadedReceipt, 
             receiptHash: receiptHashValue,
             status: paymentStatus, 
+            isCredit: paymentType === "CREDIT",
             isExtension: true, 
             durationDays: days, 
-            previousEndDate: renewable.endDate,
+            previousEndDate: renewable.endDate, 
             previousRentalStatus: renewable.status, 
             createdBy: user.id,
           });
@@ -710,6 +740,7 @@ export async function POST(req: Request) {
         receiptImageData: uploadedReceipt, 
         receiptHash: receiptHashValue,
         status: paymentStatus, 
+        isCredit: paymentType === "CREDIT",
         reviewedBy: paymentType === "WALLET" ? user.id : null,
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 

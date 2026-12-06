@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
-import { and, eq, inArray, ne } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or } from "drizzle-orm";
 import { requireUser, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
@@ -106,8 +106,9 @@ export async function POST(req: Request) {
 
       // المدة تبدأ من لحظة تأكيد المدير (لا من لحظة سحب السند من الموظف)
       // بيع مباشر / مدى الحياة: تكتمل دورته بمجرد التأكيد دون عدادات انتهاء
+      // البيع الآجل: سُلِّم فوراً والمدة جارية أصلاً — التأكيد قيد مالي فقط بلا إعادة تعيين التواريخ
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, pay.rentalId)).limit(1);
-      if (rental) {
+      if (rental && !pay.isCredit) {
         let isOneTime = rental.isLifetime;
         if (rental.accountId) {
           const [acc] = await db.select().from(accounts).where(eq(accounts.id, rental.accountId)).limit(1);
@@ -133,8 +134,10 @@ export async function POST(req: Request) {
 
       if (rental) {
         await notifyAdmin({
-          title: "تم تأكيد الطلب",
-          body: `وافق المدير على الطلب رقم ${pay.transactionRef}. يمكنك الآن عرض بيانات الحساب وإرسالها للعميل.`,
+          title: pay.isCredit ? "تم اعتماد سداد البيع الآجل" : "تم تأكيد الطلب",
+          body: pay.isCredit
+            ? `تم تأكيد سداد البيع الآجل ${pay.transactionRef} — أُقيِّد المبلغ في الحسابات النهائية.`
+            : `وافق المدير على الطلب رقم ${pay.transactionRef}. يمكنك الآن عرض بيانات الحساب وإرسالها للعميل.`,
           kind: "CONFIRMED",
           href: "/my-sales",
           forUserId: rental.createdBy,
@@ -145,7 +148,9 @@ export async function POST(req: Request) {
         "PAYMENT_CONFIRMED",
         "payments",
         pay.id,
-        `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${archiveRes.archived ? " (تمت الأرشفة في تيليجرام وحذف النسخة المؤقتة)" : ""}`
+        pay.isCredit
+          ? `تأكيد سداد بيع آجل ${pay.transactionRef} — تحوّل إلى مدفوعة ومؤكدة وقُيِّد في الحسابات النهائية`
+          : `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${archiveRes.archived ? " (تمت الأرشفة في تيليجرام وحذف النسخة المؤقتة)" : ""}`
       );
       return Response.json({ ok: true, receiptArchived: archiveRes.archived });
     }
@@ -254,9 +259,79 @@ export async function POST(req: Request) {
       if (b.customerEmail !== undefined) updateData.customerEmail = customerEmail || null;
       if (b.customerExtra !== undefined) updateData.customerExtra = customerExtra || null;
 
+      // ---------- تغيير الحساب/البروفايل (اختياري) — تحرير القديم وحجز الجديد بلا أي خصم ----------
+      const swapProfileId = Number(b.newProfileId || 0);
+      const swapAccountId = Number(b.newAccountId || 0);
+      let swapNote = "";
+      let oldAccountIdToRefresh: number | null = null;
+      if (swapProfileId > 0 && swapProfileId !== rental.profileId) {
+        // حجز محمي: البروفايل يجب أن يكون متاحاً وغير محجوزاً
+        const claimed = await db.update(profiles)
+          .set({ status: "SOLD", soldAt: now, soldBy: user.id, isOccupied: true, currentRentalId: null })
+          .where(and(
+            eq(profiles.id, swapProfileId),
+            eq(profiles.isOccupied, false),
+            or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+          ))
+          .returning();
+        if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون بيع للتو", 409);
+        const [newAcc] = await db.select().from(accounts).where(eq(accounts.id, claimed[0].accountId)).limit(1);
+        if (!newAcc || newAcc.isDeleted || newAcc.platformId !== platformId) {
+          await db.update(profiles)
+            .set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+            .where(eq(profiles.id, swapProfileId));
+          return jsonError("حساب البروفايل المحدد غير صالح لهذه المنصة", 409);
+        }
+        // تحرير البروفايل القديم (إن وُجد ومختلف)
+        if (rental.profileId && rental.profileId !== swapProfileId) {
+          await db.update(profiles)
+            .set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+            .where(eq(profiles.id, rental.profileId));
+        }
+        // ربط البروفايل الجديد بالاشتراك نفسه (بدون اشتراك/دفع جديد)
+        await db.update(profiles)
+          .set({ currentRentalId: rental.id, isOccupied: true, status: "SOLD" })
+          .where(eq(profiles.id, swapProfileId));
+        updateData.profileId = swapProfileId;
+        updateData.accountId = newAcc.id;
+        updateData.passwordUsedEncrypted = newAcc.passwordEncrypted;
+        if (rental.accountId && rental.accountId !== newAcc.id) oldAccountIdToRefresh = rental.accountId;
+        swapNote = ` — تم تغيير الملف إلى بروفايل #${claimed[0].profileNo} (إيميل ${newAcc.email || "غير محدد"}) بلا خصم جديد`;
+      } else if (swapAccountId > 0 && swapAccountId !== rental.accountId && !rental.profileId) {
+        // حساب كامل (FULL): حجز محمي للحساب الجديد + تحرير القديم
+        const claimedAcc = await db.update(accounts)
+          .set({ status: "RENTED", updatedAt: now })
+          .where(and(eq(accounts.id, swapAccountId), eq(accounts.status, "AVAILABLE"), eq(accounts.isDeleted, false)))
+          .returning();
+        if (!claimedAcc.length) return jsonError("الحساب المحدد غير متاح — قد يكون بيع للتو", 409);
+        if (claimedAcc[0].platformId !== platformId) {
+          await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, swapAccountId));
+          return jsonError("الحساب المحدد لا يخص هذه المنصة", 409);
+        }
+        // تحرير الحساب القديم إن لم يعد عليه أي اشتراك آخر (التحقق يستثني هذا الاشتراك نفسه)
+        if (rental.accountId && rental.accountId !== swapAccountId) {
+          const others = await db.select({ id: rentals.id }).from(rentals)
+            .where(and(
+              eq(rentals.accountId, rental.accountId),
+              ne(rentals.id, rental.id),
+              or(eq(rentals.status, "ACTIVE"), eq(rentals.status, "COMPLETED"))
+            ))
+            .limit(1);
+          if (!others.length) {
+            await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+          }
+          oldAccountIdToRefresh = rental.accountId;
+        }
+        updateData.accountId = swapAccountId;
+        updateData.passwordUsedEncrypted = claimedAcc[0].passwordEncrypted;
+        swapNote = ` — تم تغيير الحساب إلى ${claimedAcc[0].email || `#${swapAccountId}`} بلا خصم جديد`;
+      }
+
       await db.update(rentals).set(updateData).where(eq(rentals.id, rental.id));
-      await audit(user, "RENTAL_EDITED", "rentals", rental.id, `تعديل بيانات الاشتراك #${rental.id} للعميل: ${customerName || rental.customerId}`);
-      return Response.json({ ok: true, message: "تم حفظ التعديلات على الاشتراك بنجاح" });
+      // تحديث حالة الحساب القديم بعد تطبيق التعديل (حتى لا يظل محتكراً بهذا الاشتراك)
+      if (oldAccountIdToRefresh) await refreshAccountStatus(oldAccountIdToRefresh).catch(() => {});
+      await audit(user, "RENTAL_EDITED", "rentals", rental.id, `تعديل بيانات الاشتراك #${rental.id} للعميل: ${customerName || rental.customerId}${swapNote}`);
+      return Response.json({ ok: true, message: swapNote ? `تم حفظ التعديلات${swapNote}` : "تم حفظ التعديلات على الاشتراك بنجاح" });
     }
 
     // ---------- Rollback rental (admin only) ----------

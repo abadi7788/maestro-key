@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import {
-  AlarmClock, ArrowLeft, BellRing, Boxes, CheckCircle2, CreditCard, KeyRound, Landmark, Play, ReceiptText,
+  AlarmClock, ArrowLeft, BellRing, Boxes, CheckCircle2, Clock, CreditCard, KeyRound, Landmark, Play, ReceiptText,
   RefreshCcw, ShieldAlert, ShoppingCart, TrendingUp, Users, Wallet,
 } from "lucide-react";
 import { api, cachedApi, fetchMe, fmtDate, formatSeatsCount, getCached, getCachedMe, money, subscribeMe, type Me } from "@/lib/client";
@@ -22,6 +22,21 @@ export default function DashboardPage() {
   });
   const [due, setDue] = useState<any[]>(() => getCached<any>("/api/rentals?view=due")?.rentals || []);
   const [jobMsg, setJobMsg] = useState(""); const [busy, setBusy] = useState(false);
+  const [creditBusy, setCreditBusy] = useState<number | null>(null);
+
+  // تأكيد سداد بيع آجل → يتحوّل إلى مدفوعة ومؤكدة ويُقيَّد في الحسابات النهائية
+  async function confirmCreditSale(paymentId: number) {
+    if (!me) return;
+    setCreditBusy(paymentId);
+    try {
+      await api("/api/actions", { method: "POST", body: JSON.stringify({ action: "confirmPayment", paymentId }) });
+      await load(me, true);
+    } catch (e: any) {
+      alert(e.message || "تعذر تأكيد سداد البيع الآجل");
+    } finally {
+      setCreditBusy(null);
+    }
+  }
 
   async function load(user: Me, force = false) {
     if (isAdminRole(user.role)) {
@@ -122,6 +137,66 @@ export default function DashboardPage() {
             <StatCard label="حسابات توشك صلاحيتها" value={s.accountsExpiringSoon} sub="صلاحية الحساب نفسه تنتهي خلال 30 يوم" icon={<ShieldAlert size={20} />} tone="bg-orange-100 text-orange-700" />
             <StatCard label="بانتظار تغيير كلمة مرور" value={s.needsPasswordChange} sub="لن تُباع قبل تغيير كلمتها يدوياً" icon={<KeyRound size={20} />} tone="bg-slate-200 text-slate-200" />
           </div>
+
+          {/* المبيعات الآجلة / المعلّقة — بيع آجل بانتظار سداد المدير */}
+          {(data?.creditSales?.length ?? 0) > 0 && (
+            <section className="overflow-hidden rounded-3xl border border-purple-400/30 bg-purple-500/[.08] p-5 sm:p-6 shadow-xl">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-purple-400/20 pb-4">
+                <div>
+                  <h2 className="flex items-center gap-2 text-base font-black text-white sm:text-lg">
+                    <Clock size={20} className="text-purple-300" />
+                    المبيعات الآجلة / المعلّقة
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-400 font-semibold">
+                    عمليات بيع آجل سُلِّمت للعملاء فوراً وبانتظار السداد — اضغط «تأكيد السداد / الاعتماد» لقيدها في الحسابات النهائية.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-purple-400/30 bg-purple-500/15 px-3 py-1.5 text-xs font-black text-purple-200">
+                  {data.creditSales.length} بانتظار السداد
+                </div>
+              </div>
+              <div className="overflow-x-auto rounded-2xl border border-white/10 bg-white/[.02]">
+                <table className="w-full text-right text-xs">
+                  <thead>
+                    <tr className="border-b border-white/10 bg-white/[.04] text-slate-400 font-extrabold">
+                      <th className="p-3">المنصة</th>
+                      <th className="p-3">العميل</th>
+                      <th className="p-3">الموظف</th>
+                      <th className="p-3">المبلغ المستحق</th>
+                      <th className="p-3">التاريخ</th>
+                      <th className="p-3">الحالة</th>
+                      <th className="p-3"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {data.creditSales.map((c: any) => (
+                      <tr key={c.id} className="hover:bg-white/[.02] transition">
+                        <td className="p-3 font-extrabold text-white">{c.platformName}</td>
+                        <td className="p-3 font-bold text-slate-300">{c.customerName}</td>
+                        <td className="p-3 font-bold text-slate-300">{c.sellerName || "—"}</td>
+                        <td className="p-3 font-mono font-black text-purple-200">{money(c.amount)}</td>
+                        <td className="p-3 text-slate-400">{fmtDate(c.createdAt)}</td>
+                        <td className="p-3">
+                          <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-black text-amber-300">
+                            بانتظار السداد / تأكيد المدير
+                          </span>
+                        </td>
+                        <td className="p-3">
+                          <button
+                            onClick={() => confirmCreditSale(c.id)}
+                            disabled={creditBusy === c.id}
+                            className="rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-black text-white transition hover:bg-emerald-500 disabled:opacity-60"
+                          >
+                            {creditBusy === c.id ? "جارِ الاعتماد..." : "تأكيد السداد / الاعتماد"}
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
 
           {/* التحقق المالي والحسابي اليومي للمدير (Daily Financial Reconciliation) */}
           {data?.dailyReconciliation && (

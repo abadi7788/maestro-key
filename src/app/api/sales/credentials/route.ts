@@ -140,7 +140,12 @@ export async function GET(req: Request) {
     const pay = await db.select().from(payments)
       .where(and(eq(payments.rentalId, rentalId), eq(payments.status, "CONFIRMED"))).limit(1);
     if (!pay.length) {
-      return jsonError("🔒 البيانات مقفلة — السند ما زال «بانتظار تأكيد المدير». ستظهر بعد تأكيده.", 409);
+      // البيع الآجل: التسليم فوري بالتصميم — تُعرض البيانات دون انتظار تأكيد السداد
+      const creditPay = await db.select({ id: payments.id }).from(payments)
+        .where(and(eq(payments.rentalId, rentalId), eq(payments.status, "PENDING"), eq(payments.isCredit, true))).limit(1);
+      if (!creditPay.length) {
+        return jsonError("🔒 البيانات مقفلة — السند ما زال «بانتظار تأكيد المدير». ستظهر بعد تأكيده.", 409);
+      }
     }
     const [acc] = await db.select().from(accounts).where(eq(accounts.id, rental.accountId)).limit(1);
     if (!acc) return jsonError("الحساب غير موجود", 404);

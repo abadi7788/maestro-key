@@ -115,6 +115,9 @@ export async function GET() {
         permissions: user.permissions,
         avatarUrl: user.avatarUrl || null,
         walletBalance: w ? w.balance : Number(user.walletBalance || 0),
+        allowBankSale: user.allowBankSale !== false,
+        allowWalletSale: user.allowWalletSale !== false,
+        allowCreditSale: user.allowCreditSale === true,
       },
     },
     {
@@ -261,6 +264,9 @@ export async function POST(req: Request) {
           permissions: user.permissions,
           avatarUrl: resolvedAvatar,
           walletBalance: w ? w.balance : Number(user.walletBalance || 0),
+          allowBankSale: user.allowBankSale !== false,
+          allowWalletSale: user.allowWalletSale !== false,
+          allowCreditSale: user.allowCreditSale === true,
         },
       },
       { headers: { "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0" } }

@@ -31,6 +31,9 @@ export type Me = {
   role: "ADMIN" | "EMPLOYEE" | string;
   permissions?: string | null;
   walletBalance?: number;
+  allowBankSale?: boolean;
+  allowWalletSale?: boolean;
+  allowCreditSale?: boolean;
 };
 
 /* ---------------- Client SWR Cache + Request Deduplication ---------------- */

@@ -79,6 +79,10 @@ export async function POST(req: Request) {
         role,
         permissions: permissionsStr,
         walletBalance: String(initialBalance),
+        // صلاحيات طرق البيع: السند البنكي مفعّل افتراضياً، المحفظة مفعّلة، البيع الآجل مغلق حتى يفعّله المدير
+        allowBankSale: b.allowBankSale !== false,
+        allowWalletSale: b.allowWalletSale !== false,
+        allowCreditSale: b.allowCreditSale === true,
       }).returning();
 
       if (openWallet || initialBalance > 0) {
@@ -143,6 +147,10 @@ export async function POST(req: Request) {
       }
       if (b.password) patch.passwordHash = await bcrypt.hash(String(b.password), 10);
       if (b.unlock) { patch.failedAttempts = 0; patch.lockedUntil = null; }
+      // صلاحيات طرق البيع لكل موظف
+      if (b.allowBankSale !== undefined) patch.allowBankSale = !!b.allowBankSale;
+      if (b.allowWalletSale !== undefined) patch.allowWalletSale = !!b.allowWalletSale;
+      if (b.allowCreditSale !== undefined) patch.allowCreditSale = !!b.allowCreditSale;
       await db.update(users).set(patch).where(eq(users.id, id));
       await audit(admin, "USER_UPDATED", "users", id, JSON.stringify(Object.keys(patch)));
       return Response.json({ ok: true });
