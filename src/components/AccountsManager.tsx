@@ -226,7 +226,8 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
             disabled={busy || (rows || []).length === 0}
             onClick={() => {
               if (confirm("⚠️ هل تريد إفراغ سلة المحذوفات بالكامل؟ سيتم مسح الحسابات التي ليس لها سجلات إيجار نهائياً من قاعدة البيانات.")) {
-                act({ action: "emptyTrash" }, "تم تنفيذ أمر إفراغ السلة");
+                const pw = prompt("🔐 أدخل كلمة مرور المدير لتأكيد إفراغ السلة نهائياً:");
+                if (pw) act({ action: "emptyTrash", adminPassword: pw }, "تم تنفيذ أمر إفراغ السلة");
               }
             }}
             className="btn-danger"
@@ -403,13 +404,13 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                         </button>
                       )}
                       {a.status === "NEEDS_PASSWORD_CHANGE" && <button onClick={() => setPwFor(a)} className="btn-gold px-3 py-2 text-xs"><KeyRound size={15} /> تم تغيير كلمة المرور</button>}
-                      {expDays !== null && expDays < 0 && <button disabled={busy} onClick={() => { if (confirm("هذا الحساب منتهي الصلاحية. هل تريد حذفه وإمكانية إضافة حساب جديد بدل منه؟")) act({ action: "deleteExpired", accountId: a.id }, "تم حذف الحساب منتهي الصلاحية"); }} className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-red-700"><XOctagon size={15} /> حذف حساب منتهي</button>}
+                      {expDays !== null && expDays < 0 && <button disabled={busy} onClick={() => { if (confirm("هذا الحساب منتهي الصلاحية. هل تريد حذفه وإمكانية إضافة حساب جديد بدل منه؟")) { const pw = prompt("🔐 أدخل كلمة مرور المدير لتأكيد الحذف النهائي:"); if (pw) act({ action: "deleteExpired", accountId: a.id, adminPassword: pw }, "تم حذف الحساب منتهي الصلاحية"); } }} className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-red-700"><XOctagon size={15} /> حذف حساب منتهي</button>}
                       <button disabled={busy} onClick={() => { const reason = prompt("سبب نقل الحساب إلى سلة المحذوفات:") ?? ""; act({ action: "moveToTrash", accountId: a.id, reason }, "تم نقل الحساب إلى سلة المحذوفات (حذف ناعم)"); }} className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-[#101828] px-3 py-2 text-xs font-bold text-red-300 hover:bg-red-500/10"><Trash2 size={15} /> حذف</button>
                     </>
                   ) : (
                     <>
                       <button disabled={busy} onClick={() => act({ action: "restore", accountId: a.id }, "تم استرجاع الحساب إلى المخزون")} className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"><RotateCcw size={15} /> استرجاع للمخزون</button>
-                      <button disabled={busy} onClick={() => { if (confirm("⚠️ حذف نهائي لا يمكن التراجع عنه. متأكد؟") && confirm("تأكيد أخير: سيُمسح الحساب من السيرفر نهائياً.")) act({ action: "permanentDelete", accountId: a.id }, "تم الحذف النهائي"); }} className="btn-danger px-3 py-2 text-xs"><XOctagon size={15} /> حذف نهائي</button>
+                      <button disabled={busy} onClick={() => { if (confirm("⚠️ حذف نهائي لا يمكن التراجع عنه. متأكد؟")) { const pw = prompt("🔐 أدخل كلمة مرور المدير لتأكيد الحذف النهائي:"); if (pw) act({ action: "permanentDelete", accountId: a.id, adminPassword: pw }, "تم الحذف النهائي"); } }} className="btn-danger px-3 py-2 text-xs"><XOctagon size={15} /> حذف نهائي</button>
                       {a.totalRentals > 0 && <span className="self-center text-[11px] font-bold text-slate-400">الحذف النهائي محظور لوجود سجل إيجارات مالي</span>}
                     </>
                   )}

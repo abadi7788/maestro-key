@@ -1,11 +1,10 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
-import { requireUser, audit, jsonError } from "@/lib/auth";
+import { and, eq, inArray, ne } from "drizzle-orm";
+import { requireUser, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
-import { formatDate, renderTemplate, cleanPhone } from "@/lib/constants";
-import bcrypt from "bcryptjs";
+import { formatDate, renderTemplate, cleanPhone, phoneVariants } from "@/lib/constants";
 import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
 import { normalizeDeliveryMode, lifetimeEndDate } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
@@ -173,7 +172,8 @@ export async function POST(req: Request) {
           await db.update(rentals).set({ endDate: pay.previousEndDate, status: prevStatus === "ENDED" ? "ENDED" : "ACTIVE", updatedAt: now }).where(eq(rentals.id, rental.id));
         } else {
           await db.update(rentals).set({ status: "REJECTED", updatedAt: now }).where(eq(rentals.id, rental.id));
-          if (rental.profileId) await db.update(profiles).set({ isOccupied: false, currentRentalId: null }).where(eq(profiles.id, rental.profileId));
+          // تحرير البروفايل بالكامل (يشمل status/soldAt/soldBy حتى لا يبقى حبيساً في SOLD)
+          if (rental.profileId) await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null }).where(eq(profiles.id, rental.profileId));
         }
         if (rental.accountId) {
           // روابط الدعوة والأكواد: إرجاع مرة الاستخدام المستهلكة
@@ -225,6 +225,12 @@ export async function POST(req: Request) {
       if (customerName || customerPhone) {
         const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
         if (cust) {
+          // منع اصطدام الرقم المحدَّث (نظيف) بعميل آخر مسجَّل بصيغة قديمة (+…/00…)
+          if (customerPhone && customerPhone !== cust.phone) {
+            const dup = await db.select({ id: customers.id }).from(customers)
+              .where(and(inArray(customers.phone, phoneVariants(customerPhone)), ne(customers.id, cust.id))).limit(1);
+            if (dup.length) return jsonError("يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
+          }
           await db.update(customers).set({
             name: customerName || cust.name,
             phone: customerPhone || cust.phone,
@@ -326,8 +332,8 @@ export async function POST(req: Request) {
       const adminPassword = String(b.adminPassword || "");
       if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
 
-      // التحقق من كلمة مرور المدير
-      const validPw = await bcrypt.compare(adminPassword, user.passwordHash);
+      // التحقق من كلمة مرور المدير المسجل للدخول حالياً (bcrypt أو نصية حسب تخزين users)
+      const validPw = await verifyAdminPassword(user, adminPassword);
       if (!validPw) {
         await audit(user, "HARD_DELETE_REJECTED", "rentals", rentalId, "محاولة حذف اشتراك بكلمة مرور مدير خاطئة");
         return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
@@ -530,13 +536,28 @@ export async function POST(req: Request) {
     }
     if (action === "permanentDelete") {
       const accountId = Number(b.accountId);
+      // الحذف النهائي يتطلب كلمة مرور المدير المسجل للدخول حالياً
+      const adminPassword = String(b.adminPassword || "");
+      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
+      if (!(await verifyAdminPassword(user, adminPassword))) {
+        await audit(user, "PERMANENT_DELETE_REJECTED", "accounts", accountId, "محاولة حذف حساب نهائياً بكلمة مرور مدير خاطئة");
+        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
+      }
       const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
       if (hasRentals.length) return jsonError("لا يمكن الحذف النهائي لحساب له سجل إيجارات — يبقى في المحذوفات حفاظاً على السجل المالي", 409);
+      await db.delete(profiles).where(eq(profiles.accountId, accountId));
       await db.delete(accounts).where(eq(accounts.id, accountId));
-      await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات");
+      await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات بعد التحقق من كلمة مرور المدير");
       return Response.json({ ok: true });
     }
     if (action === "emptyTrash") {
+      // الإفراغ النهائي يتطلب كلمة مرور المدير
+      const adminPassword = String(b.adminPassword || "");
+      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد إفراغ السلة");
+      if (!(await verifyAdminPassword(user, adminPassword))) {
+        await audit(user, "TRASH_EMPTY_REJECTED", "accounts", null, "محاولة إفراغ السلة بكلمة مرور مدير خاطئة");
+        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض العملية", 403);
+      }
       const trashed = await db.select({ id: accounts.id, email: accounts.email }).from(accounts).where(eq(accounts.isDeleted, true));
       let deletedCount = 0;
       let keptCount = 0;
@@ -697,6 +718,13 @@ export async function POST(req: Request) {
     // ---------- Delete an EXPIRED account directly (expired master validity) ----------
     if (action === "deleteExpired") {
       const accountId = Number(b.accountId);
+      // الحذف النهائي لحساب منتهي يتطلب كلمة مرور المدير أيضاً
+      const adminPassword = String(b.adminPassword || "");
+      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
+      if (!(await verifyAdminPassword(user, adminPassword))) {
+        await audit(user, "EXPIRED_DELETE_REJECTED", "accounts", accountId, "محاولة حذف حساب منتهي بكلمة مرور مدير خاطئة");
+        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
+      }
       const [acc] = await db.select().from(accounts).where(eq(accounts.id, accountId)).limit(1);
       if (!acc) return jsonError("حساب غير موجود", 404);
       if (!acc.expiryDate || new Date(acc.expiryDate) >= new Date()) return jsonError("هذا الحساب لم ينتهِ بعد — لا يمكن حذفه كمُنتهٍ", 409);
@@ -754,7 +782,8 @@ export async function POST(req: Request) {
       let newProfile: any = null;
 
       if (isProfile) {
-        // البحث عن بروفايل متاح لنفس المنصة
+        // البحث عن بروفايل متاح لنفس المنصة — حسابات البروفايلات قد تكون مشغولة جزئياً
+        // (status قد تكون RENTED مع بروفايلات فارغة) فلا يُشترط حساب AVAILABLE
         const availProfiles = await db
           .select({
             profile: profiles,
@@ -766,7 +795,7 @@ export async function POST(req: Request) {
             and(
               eq(accounts.platformId, plat.id),
               eq(accounts.isDeleted, false),
-              eq(accounts.status, "AVAILABLE"),
+              ne(accounts.status, "NEEDS_PASSWORD_CHANGE"),
               eq(profiles.status, "AVAILABLE"),
               eq(profiles.isOccupied, false)
             )
@@ -780,7 +809,7 @@ export async function POST(req: Request) {
         newProfile = availProfiles[0].profile;
         newAccount = availProfiles[0].account;
 
-        // إخلاء البروفايل القديم
+        // إخلاء البروفايل القديم أولاً (حجز مشروط — لا يُحرَّر أكثر من مرة)
         if (rental.profileId) {
           await db.update(profiles).set({
             isOccupied: false,
@@ -791,14 +820,19 @@ export async function POST(req: Request) {
           }).where(eq(profiles.id, rental.profileId));
         }
 
-        // تخصيص البروفايل الجديد للطلب
-        await db.update(profiles).set({
+        // تخصيص البروفايل الجديد للطلب — حجز مشروط بحالة فراغه فعلياً (يمنع الازدواج عند تنفيذ متزامن)
+        const claimedNew = await db.update(profiles).set({
           isOccupied: true,
           currentRentalId: rental.id,
           status: "SOLD",
           soldAt: now,
           soldBy: user.id,
-        }).where(eq(profiles.id, newProfile.id));
+        })
+          .where(and(eq(profiles.id, newProfile.id), eq(profiles.isOccupied, false), eq(profiles.status, "AVAILABLE")))
+          .returning();
+        if (!claimedNew.length) {
+          return jsonError("البروفايل المعتمد للتعويض تم حجزه للتو — أعد المحاولة واختر آخر", 409);
+        }
 
         // تحديث بيانات الاشتراك
         await db.update(rentals).set({
@@ -833,13 +867,22 @@ export async function POST(req: Request) {
 
         newAccount = availAccounts[0];
 
-        // تحرير الحساب القديم
-        if (rental.accountId) {
-          await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+        // تخصيص الحساب الجديد أولاً — حجز مشروط بحالة توفره فعلياً (يمنع الازدواج عند تنفيذ متزامن)
+        const claimedNewAcc = await db.update(accounts).set({ status: "RENTED", updatedAt: now })
+          .where(and(eq(accounts.id, newAccount.id), eq(accounts.status, "AVAILABLE")))
+          .returning();
+        if (!claimedNewAcc.length) {
+          return jsonError("الحساب المعتمد للتعويض تم حجزه للتو — أعد المحاولة", 409);
         }
 
-        // تخصيص الحساب الجديد
-        await db.update(accounts).set({ status: "RENTED", updatedAt: now }).where(eq(accounts.id, newAccount.id));
+        // تحرير الحساب القديم بعد نجاح حجز الجديد — ما لم يكن مستخدماً باشتراك نشط آخر
+        if (rental.accountId && rental.accountId !== newAccount.id) {
+          const stillUsed = await db.select({ id: rentals.id }).from(rentals)
+            .where(and(eq(rentals.accountId, rental.accountId), eq(rentals.status, "ACTIVE"), ne(rentals.id, rental.id))).limit(1);
+          if (!stillUsed.length) {
+            await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+          }
+        }
 
         await db.update(rentals).set({
           accountId: newAccount.id,

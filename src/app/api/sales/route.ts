@@ -1,11 +1,11 @@
 import { db } from "@/db";
 import { accounts, profiles, customers, rentals, payments, platforms, walletBalances, paymentMethods } from "@/db/schema";
-import { and, asc, desc, eq, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { deductFromWallet, refundToWallet } from "@/lib/wallet";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { encryptText, decryptText, hashText } from "@/lib/crypto";
-import { ALLOWED_DURATIONS, addDays, cleanPhone, formatDate, renderTemplate } from "@/lib/constants";
+import { ALLOWED_DURATIONS, addDays, cleanPhone, phoneVariants, formatDate, renderTemplate } from "@/lib/constants";
 import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
 import { normalizeDeliveryMode, lifetimeEndDate, type DeliveryMode } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
@@ -22,13 +22,16 @@ export async function GET(req: Request) {
     await requireUser();
     const phone = cleanPhone(new URL(req.url).searchParams.get("phone") || "");
     if (phone.length < 7) return Response.json({ customer: null, rentals: [] });
-    const [customer] = await db.select().from(customers).where(eq(customers.phone, phone)).limit(1);
+    const [customer] = await db.select().from(customers)
+      .where(inArray(customers.phone, phoneVariants(phone))).limit(1);
     if (!customer) return Response.json({ customer: null, rentals: [] });
     const rows = await db.select({
       id: rentals.id, platformId: rentals.platformId, status: rentals.status, rentalType: rentals.rentalType,
       startDate: rentals.startDate, endDate: rentals.endDate, durationDays: rentals.durationDays,
       platformName: platforms.name, profileId: rentals.profileId, accountType: accounts.type,
+      profileNo: profiles.profileNo, accountId: rentals.accountId,
     }).from(rentals).innerJoin(platforms, eq(rentals.platformId, platforms.id)).leftJoin(accounts, eq(rentals.accountId, accounts.id))
+      .leftJoin(profiles, eq(rentals.profileId, profiles.id))
       .where(eq(rentals.customerId, customer.id)).orderBy(desc(rentals.createdAt)).limit(20);
     const orderCount = rows.length;
     const tag = orderCount >= 3 ? "VIP" : orderCount >= 1 ? "ACTIVE" : "NEW";
@@ -49,7 +52,7 @@ export async function POST(req: Request) {
     await runDailyJob({ sendAlerts: false });
     const b = await req.json().catch(() => ({}));
     const platformId = Number(b.platformId);
-    const preferredAccountId = Number(b.accountId || 0);
+    const preferredAccountId = Number(b.accountId || 0) || (b.renewalMode === "MOVE" ? Number(b.newAccountId || 0) : 0);
     const durationDays = Number(b.durationDays);
     const paymentType = b.paymentType === "WALLET" ? "WALLET" : "RECEIPT";
     const paymentMethodId = paymentType === "WALLET" ? null : Number(b.paymentMethodId);
@@ -58,7 +61,7 @@ export async function POST(req: Request) {
     const receipt: string = paymentType === "WALLET" ? "" : String(b.receiptImageData || "");
     const customerName = String(b.customerName || "").trim();
     const customerPhone = cleanPhone(String(b.customerPhone || ""));
-    const forceNew = b.mode === "NEW" || preferredAccountId > 0;
+    const forceNew = b.mode === "NEW" || (preferredAccountId > 0 && b.renewalMode !== "MOVE");
     const deliverySource = b.deliverySource === "MANUAL" ? "MANUAL" : "AUTO";
     const manualEmail = String(b.manualEmail || "").trim();
     const manualPassword = String(b.manualPassword || "");
@@ -70,6 +73,13 @@ export async function POST(req: Request) {
 
     const rawType = b.accountType ?? b.saleType;
     const saleType = rawType === "FULL" || rawType === "FULL_PROFILE" ? "FULL" : rawType === "PROFILE" ? "PROFILE" : "AUTO";
+
+    // الاختيار اليدوي للبروفايل + وضع التجديد (نفس الحساب أو النقل لحساب آخر)
+    const renewalMode = b.renewalMode === "MOVE" ? "MOVE" : "SAME";
+    const newProfileId = Number(b.newProfileId || 0);
+    const newAccountId = Number(b.newAccountId || 0);
+    // في مسار البيع الجديد: profileId يُستخدم كخيار يدوي، وnewProfileId يُعامل معاملته عند غياب اشتراك قابل للتجديد
+    const requestedProfileId = Number(b.profileId || 0) || (renewalMode === "MOVE" ? newProfileId : 0);
 
     if (!platformId) return jsonError("اختر المنصة أولاً");
     if (!Number.isFinite(amount) || amount <= 0) return jsonError("أدخل سعر الاشتراك يدوياً");
@@ -168,7 +178,8 @@ export async function POST(req: Request) {
       return jsonError("هذا الاشتراك يتطلب إيميل العميل للتفعيل — اطلبه من العميل وأدخله أولاً");
     }
 
-    let [customer] = await db.select().from(customers).where(eq(customers.phone, customerPhone)).limit(1);
+    let [customer] = await db.select().from(customers)
+      .where(inArray(customers.phone, phoneVariants(customerPhone))).limit(1);
     if (!customer) {
       if (!customerName) {
         if (walletDeducted && chargedUserId) await refundToWallet(chargedUserId, chargedAmount, "استرجاع: اسم العميل مفقود");
@@ -374,7 +385,135 @@ export async function POST(req: Request) {
         .where(and(eq(rentals.customerId, customer.id), eq(rentals.platformId, platformId)))
         .orderBy(desc(rentals.createdAt));
       const renewable = candidates.find((r) => r.status === "ACTIVE") || candidates.find((r) => r.status === "ENDED");
-      if (renewable && renewable.accountId) {
+
+      // ===== تجديد على حساب/بروفايل آخر (MOVE) =====
+      if (renewable && renewalMode === "MOVE") {
+        // الهدف الجديد يُحدَّد حصراً عبر newProfileId/newAccountId — لا يُستخدم profileId القديم إطلاقاً
+        const moveProfileId = newProfileId > 0 ? newProfileId : 0;
+        const moveAccountId = newAccountId > 0 ? newAccountId : (moveProfileId > 0 ? 0 : preferredAccountId);
+        if (!moveProfileId && !moveAccountId) {
+          return jsonError("اختر الحساب أو البروفايل الجديد الذي تريد نقل الاشتراك إليه", 400);
+        }
+
+        // 1) احجز الهدف الجديد أولاً (بروفايل يدوي أو حساب كامل)
+        let newAcc: typeof accounts.$inferSelect | null = null;
+        let newProf: typeof profiles.$inferSelect | null = null;
+        if (moveProfileId > 0) {
+          const claimed = await db.update(profiles)
+            .set({ status: "SOLD", soldAt: now, soldBy: user.id, isOccupied: true, currentRentalId: null })
+            .where(and(
+              eq(profiles.id, moveProfileId),
+              eq(profiles.isOccupied, false),
+              or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+            ))
+            .returning();
+          if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون محجوزاً للتو، اختر آخر", 409);
+          const [accRow] = await db.select().from(accounts).where(eq(accounts.id, claimed[0].accountId)).limit(1);
+          if (!accRow || accRow.isDeleted || accRow.platformId !== platformId || accRow.status === "NEEDS_PASSWORD_CHANGE"
+            || (accRow.expiryDate && new Date(accRow.expiryDate) <= now)) {
+            await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+              .where(eq(profiles.id, moveProfileId));
+            return jsonError("حساب البروفايل المحدد غير صالح للبيع حالياً", 409);
+          }
+          newAcc = accRow;
+          newProf = claimed[0];
+        } else {
+          const [accRow] = await db.select().from(accounts).where(eq(accounts.id, moveAccountId)).limit(1);
+          if (!accRow || accRow.isDeleted || accRow.platformId !== platformId || accRow.type !== "FULL"
+            || accRow.status !== "AVAILABLE" || (accRow.expiryDate && new Date(accRow.expiryDate) <= now)) {
+            return jsonError("الحساب المحدد غير متاح للبيع حالياً", 409);
+          }
+          const claimedAccRows = await db.update(accounts)
+            .set({ status: "RENTED", updatedAt: now })
+            .where(and(eq(accounts.id, accRow.id), eq(accounts.status, "AVAILABLE")))
+            .returning();
+          if (!claimedAccRows.length) return jsonError("الحساب المحدد تم حجزه للتو — اختر حساباً آخر", 409);
+          newAcc = claimedAccRows[0];
+        }
+
+        let rentalMoved = false;
+        try {
+          // 2) حدّث الاشتراك ليشير للحساب/البروفايل الجديد مع مدّ المدة
+          const newEnd = lifetime ? lifetimeEndDate() : (renewable.status === "ACTIVE" ? addDays(new Date(renewable.endDate), days) : addDays(now, days));
+          const uploadedReceipt = await getStoredReceiptRef();
+          await db.update(rentals).set({
+            accountId: newAcc.id,
+            profileId: newProf?.id ?? null,
+            passwordUsedEncrypted: newAcc.passwordEncrypted,
+            status: "ACTIVE",
+            startDate: renewable.status === "ACTIVE" ? renewable.startDate : now,
+            endDate: newEnd, durationDays: lifetime ? 0 : days, isLifetime: lifetime,
+            whatsappAlertSent: false, whatsappAlertSentAt: null, updatedAt: now,
+          }).where(eq(rentals.id, renewable.id));
+          rentalMoved = true;
+
+          // ربط البروفايل الجديد بالاشتراك نفسه
+          if (newProf) {
+            await db.update(profiles).set({ currentRentalId: renewable.id, isOccupied: true, status: "SOLD" })
+              .where(eq(profiles.id, newProf.id));
+          }
+
+          // 3) حرّر البروفايل/الحساب القديم ONLY (لا يمس أي بروفايل آخر)
+          if (renewable.profileId && (!newProf || renewable.profileId !== newProf.id)) {
+            await db.update(profiles)
+              .set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+              .where(eq(profiles.id, renewable.profileId));
+          }
+          if (renewable.accountId && renewable.accountId !== newAcc.id) {
+            const [oldAcc] = await db.select().from(accounts).where(eq(accounts.id, renewable.accountId)).limit(1);
+            if (oldAcc) {
+              if (oldAcc.type === "FULL") {
+                const others = await db.select({ id: rentals.id }).from(rentals)
+                  .where(and(eq(rentals.accountId, oldAcc.id), eq(rentals.status, "ACTIVE"), ne(rentals.id, renewable.id)));
+                if (!others.length) await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, oldAcc.id));
+              }
+              await refreshAccountStatus(oldAcc.id);
+            }
+          }
+
+          await db.insert(payments).values({
+            rentalId: renewable.id,
+            paymentMethodId: effectivePaymentMethodId,
+            transactionRef,
+            amount,
+            receiptImageData: uploadedReceipt,
+            receiptHash: receiptHashValue,
+            status: paymentStatus,
+            isExtension: true,
+            durationDays: days,
+            previousEndDate: renewable.endDate,
+            previousRentalStatus: renewable.status,
+            createdBy: user.id,
+          });
+
+          await processWalletDeduction(renewable.id, `تجديد بنقل اشتراك: ${platform.name}`);
+          await refreshAccountStatus(newAcc.id);
+          if (newAcc.type === "FULL" && (newAcc.deliveryKind === "CREDENTIALS")) {
+            await db.update(accounts).set({ status: "RENTED", updatedAt: now }).where(eq(accounts.id, newAcc.id));
+          }
+          await audit(user, "RENEWAL_MOVED", "rentals", renewable.id,
+            `تجديد بنقل الاشتراك من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`);
+          return respondWithAccount(renewable.id, newAcc, newProf, newEnd, true);
+        } catch (moveErr) {
+          // تحرير الهدف الجديد عند الفشل فقط إذا لم يُرحَّل الاشتراك إليه بعد
+          // (بعد الترحيل يبقى الهدف متصلاً بالاشتراك — تحريره يُنشئ حالة معلقة أسوأ)
+          if (!rentalMoved) {
+            try {
+              if (newProf) {
+                await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+                  .where(eq(profiles.id, newProf.id));
+              } else if (newAcc) {
+                await db.update(accounts).set({ status: "AVAILABLE", updatedAt: new Date() }).where(eq(accounts.id, newAcc.id));
+                await refreshAccountStatus(newAcc.id);
+              }
+            } catch {}
+          }
+          throw moveErr;
+        }
+      }
+
+      // ===== تجديد على نفس الحساب والبروفايل (SAME — افتراضي) =====
+      if (renewable && renewable.accountId && renewalMode !== "MOVE") {
         const [acc] = await db.select().from(accounts).where(eq(accounts.id, renewable.accountId)).limit(1);
         let prof: typeof profiles.$inferSelect | null = null;
         let stillHeld = false;
@@ -382,9 +521,41 @@ export async function POST(req: Request) {
           if (acc.type === "PROFILE" && renewable.profileId) {
             const [p] = await db.select().from(profiles).where(eq(profiles.id, renewable.profileId)).limit(1);
             prof = p ?? null;
-            stillHeld = !!p && p.isOccupied && p.currentRentalId === renewable.id;
+            if (p && (p.isOccupied || p.status === "SOLD")) {
+              // البروفايل لا يزال محجوزاً لهذا الاشتراك (أو مؤشره فارغ/مكرر بسبب بيانات قديمة) — نصحح الربط للاشتراك نفسه فقط
+              stillHeld = p.currentRentalId === renewable.id || p.currentRentalId == null;
+              if (stillHeld && p.currentRentalId !== renewable.id) {
+                await db.update(profiles).set({ currentRentalId: renewable.id, isOccupied: true, status: "SOLD" }).where(eq(profiles.id, p.id));
+              }
+            } else if (p && !p.isOccupied && (p.status === "AVAILABLE" || !p.status)) {
+              // البروفايل نفس العميل أصبح متاحاً (مثلاً بعد تنظيف يتيم) — نعيده لهذا الاشتراك فقط دون سحب بروفايل آخر
+              const reHeld = await db.update(profiles)
+                .set({ isOccupied: true, status: "SOLD", currentRentalId: renewable.id, soldAt: now, soldBy: user.id })
+                .where(and(eq(profiles.id, p.id), eq(profiles.isOccupied, false)))
+                .returning();
+              if (reHeld.length) { prof = reHeld[0]; stillHeld = true; }
+            }
           } else {
-            stillHeld = renewable.status === "ACTIVE" || acc.status === "NEEDS_PASSWORD_CHANGE";
+            // حساب كامل أو رابط/كود على نفس الحساب — يُعاد حجزه للتجديد دون سحب حساب آخر
+            if (renewable.status === "ACTIVE") {
+              stillHeld = true;
+            } else if (acc.status === "AVAILABLE" || acc.status === "NEEDS_PASSWORD_CHANGE") {
+              // اشتراك منتهٍ والحساب عاد للمخزون — نعيده لهذا الاشتراك فقط (حساب واحد لا يُسلَّم لاشتراكين)
+              if (acc.type === "FULL" && (acc.deliveryKind === "CREDENTIALS" || !acc.deliveryKind) && acc.status === "AVAILABLE") {
+                const reHeld = await db.update(accounts)
+                  .set({ status: "RENTED", updatedAt: now })
+                  .where(and(eq(accounts.id, acc.id), eq(accounts.status, "AVAILABLE")))
+                  .returning();
+                stillHeld = reHeld.length > 0;
+              } else {
+                stillHeld = true; // روابط/أكواد لا تتطلب حجز حالة
+              }
+            } else if (acc.status === "RENTED") {
+              // لا يزال محجوزاً — تأكد أنه ليس محجوزاً لاشتراك نشط آخر
+              const others = await db.select({ id: rentals.id }).from(rentals)
+                .where(and(eq(rentals.accountId, acc.id), eq(rentals.status, "ACTIVE"), ne(rentals.id, renewable.id))).limit(1);
+              stillHeld = others.length === 0;
+            }
           }
         }
         if (acc && stillHeld) {
@@ -419,109 +590,83 @@ export async function POST(req: Request) {
           return respondWithAccount(renewable.id, acc, prof, newEnd, true);
         }
       }
+      //SAME على اشتراك مرتبط بحساب: لا يُسمح بالسقوط لمسار بيع جديد (منه ينشأ اشتراك ثانٍ يمسك بروفايلاً آخر).
+      //اشتراكات التسليم اليدوي (accountId فارغ) لا تمسك بروفايلاً — يُسمح لها بالمتابعة لمسار جديد.
+      if (renewable && renewalMode === "SAME" && renewable.accountId) {
+        return jsonError("تعذّر تجديد الاشتراك على نفس الحساب/البروفايل — تأكد من حالة الحساب أو استخدم وضع النقل إلى حساب آخر", 409);
+      }
     }
 
     // ---------- New sale path ----------
     const neededEnd = lifetime ? lifetimeEndDate() : addDays(now, days);
-    const rawCandidates = await db.select().from(accounts)
-      .where(and(eq(accounts.platformId, platformId), eq(accounts.isDeleted, false)))
-      .orderBy(asc(accounts.expiryDate));
-
-    // ترتيب ذكي: إذا اختار المستخدم حساباً محدداً يُمنح الأولوية؛ وإلا نفضل ما يغطي المدة أولاً
-    // دون منع أو تقييد البيع أبداً إذا كانت أيام الإيميل المتبقية أقل من مدة اشتراك العميل
-    const accCandidates = [...rawCandidates].sort((a, b) => {
-      if (preferredAccountId > 0) {
-        if (a.id === preferredAccountId && b.id !== preferredAccountId) return -1;
-        if (b.id === preferredAccountId && a.id !== preferredAccountId) return 1;
-      }
-      const aCovers = lifetime || !a.expiryDate || new Date(a.expiryDate) >= neededEnd;
-      const bCovers = lifetime || !b.expiryDate || new Date(b.expiryDate) >= neededEnd;
-      if (aCovers !== bCovers) return aCovers ? -1 : 1;
-      const aMs = a.expiryDate ? new Date(a.expiryDate).getTime() : Number.MAX_SAFE_INTEGER;
-      const bMs = b.expiryDate ? new Date(b.expiryDate).getTime() : Number.MAX_SAFE_INTEGER;
-      return aMs - bMs;
-    });
-
     let claimedAcc: typeof accounts.$inferSelect | null = null;
     let claimedProfile: typeof profiles.$inferSelect | null = null;
 
-    for (const acc of accCandidates) {
-      if (acc.status === "NEEDS_PASSWORD_CHANGE") continue;
-      if (acc.expiryDate && new Date(acc.expiryDate) <= now) continue;
-      const accKind = acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY" ? acc.deliveryKind : "CREDENTIALS";
-      if (accKind !== "CREDENTIALS") {
-        if (acc.status !== "AVAILABLE") continue;
-        const inc = await db.update(accounts).set({ usedCount: sql`${accounts.usedCount} + 1`, updatedAt: now })
-          .where(and(eq(accounts.id, acc.id), eq(accounts.status, "AVAILABLE"), or(isNull(accounts.maxUses), lt(accounts.usedCount, accounts.maxUses))))
-          .returning();
-        if (!inc.length) continue;
-        claimedAcc = inc[0]; claimedProfile = null; break;
+    if (requestedProfileId > 0) {
+      // ===== حجز بروفايل محدد يدوياً (بدون أي سحب تلقائي) =====
+      const claimed = await db.update(profiles)
+        .set({ status: "SOLD", soldAt: now, soldBy: user.id, isOccupied: true, currentRentalId: null })
+        .where(and(
+          eq(profiles.id, requestedProfileId),
+          eq(profiles.isOccupied, false),
+          or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+        ))
+        .returning();
+      if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون محجوزاً للتو، اختر بروفايلاً آخر من القائمة", 409);
+      const [profAcc] = await db.select().from(accounts).where(eq(accounts.id, claimed[0].accountId)).limit(1);
+      if (!profAcc || profAcc.isDeleted || profAcc.platformId !== platformId || profAcc.status === "NEEDS_PASSWORD_CHANGE"
+        || (profAcc.expiryDate && new Date(profAcc.expiryDate) <= now)) {
+        await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+          .where(eq(profiles.id, requestedProfileId));
+        return jsonError("حساب البروفايل المحدد غير صالح للبيع حالياً", 409);
+      }
+      claimedAcc = profAcc;
+      claimedProfile = claimed[0];
+    } else {
+      if (saleType === "PROFILE") {
+        // إلغاء كامل للسحب التلقائي: بيع البروفايل يتطلب اختياراً يدوياً
+        return jsonError("اختر البروفايل يدوياً من القائمة المتاحة قبل تأكيد العملية", 400);
       }
 
-      if (acc.type === "FULL") {
-        if (saleType === "PROFILE") continue;
-        if (acc.status !== "AVAILABLE") continue;
-        const claimed = await db.update(accounts).set({ status: "RENTED", updatedAt: now })
-          .where(and(eq(accounts.id, acc.id), eq(accounts.status, "AVAILABLE"))).returning();
-        if (claimed.length) { claimedAcc = claimed[0]; break; }
-      } else {
-        if (saleType === "FULL") continue;
-        let claimedProfileRow: any = null;
-        try {
-          const claimed = await db.execute(sql`
-            UPDATE profiles
-            SET status = 'SOLD',
-                sold_at = now(),
-                sold_by = ${user.id},
-                is_occupied = true,
-                current_rental_id = NULL
-            WHERE id = (
-              SELECT id FROM profiles
-              WHERE account_id = ${acc.id} AND (status = 'AVAILABLE' OR status IS NULL)
-              ORDER BY id ASC
-              FOR UPDATE SKIP LOCKED
-              LIMIT 1
-            )
-            RETURNING id, account_id, profile_no, profile_name, pin, status
-          `);
-          const rows = claimed.rows as any[];
-          if (rows.length) claimedProfileRow = rows[0];
-        } catch (colErr) {
-          console.warn("[Profiles] Falling back to standard occupancy update:", colErr);
-          const fallback = await db.execute(sql`
-            UPDATE profiles
-            SET is_occupied = true,
-                current_rental_id = NULL
-            WHERE id = (
-              SELECT id FROM profiles
-              WHERE account_id = ${acc.id} AND is_occupied = false
-              ORDER BY id ASC
-              FOR UPDATE SKIP LOCKED
-              LIMIT 1
-            )
-            RETURNING id, account_id, profile_no, profile_name, pin
-          `);
-          const rows = fallback.rows as any[];
-          if (rows.length) claimedProfileRow = { ...rows[0], status: "SOLD" };
+      const rawCandidates = await db.select().from(accounts)
+        .where(and(eq(accounts.platformId, platformId), eq(accounts.isDeleted, false)))
+        .orderBy(asc(accounts.expiryDate));
+
+      // ترتيب ذكي: إذا اختار المستخدم حساباً محدداً يُمنح الأولوية؛ وإلا نفضل ما يغطي المدة أولاً
+      // دون منع أو تقييد البيع أبداً إذا كانت أيام الإيميل المتبقية أقل من مدة اشتراك العميل
+      const accCandidates = [...rawCandidates].sort((a, b) => {
+        if (preferredAccountId > 0) {
+          if (a.id === preferredAccountId && b.id !== preferredAccountId) return -1;
+          if (b.id === preferredAccountId && a.id !== preferredAccountId) return 1;
+        }
+        const aCovers = lifetime || !a.expiryDate || new Date(a.expiryDate) >= neededEnd;
+        const bCovers = lifetime || !b.expiryDate || new Date(b.expiryDate) >= neededEnd;
+        if (aCovers !== bCovers) return aCovers ? -1 : 1;
+        const aMs = a.expiryDate ? new Date(a.expiryDate).getTime() : Number.MAX_SAFE_INTEGER;
+        const bMs = b.expiryDate ? new Date(b.expiryDate).getTime() : Number.MAX_SAFE_INTEGER;
+        return aMs - bMs;
+      });
+
+      for (const acc of accCandidates) {
+        if (acc.status === "NEEDS_PASSWORD_CHANGE") continue;
+        if (acc.expiryDate && new Date(acc.expiryDate) <= now) continue;
+        const accKind = acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY" ? acc.deliveryKind : "CREDENTIALS";
+        if (accKind !== "CREDENTIALS") {
+          if (acc.status !== "AVAILABLE") continue;
+          const inc = await db.update(accounts).set({ usedCount: sql`${accounts.usedCount} + 1`, updatedAt: now })
+            .where(and(eq(accounts.id, acc.id), eq(accounts.status, "AVAILABLE"), or(isNull(accounts.maxUses), lt(accounts.usedCount, accounts.maxUses))))
+            .returning();
+          if (!inc.length) continue;
+          claimedAcc = inc[0]; claimedProfile = null; break;
         }
 
-        if (claimedProfileRow) {
-          claimedAcc = acc;
-          claimedProfile = {
-            id: claimedProfileRow.id,
-            accountId: claimedProfileRow.account_id,
-            profileNo: claimedProfileRow.profile_no,
-            profileName: claimedProfileRow.profile_name,
-            pin: claimedProfileRow.pin,
-            isOccupied: true,
-            currentRentalId: null,
-            status: claimedProfileRow.status || "SOLD",
-            soldAt: now,
-            soldBy: user.id,
-            createdAt: now,
-          } as typeof profiles.$inferSelect;
-          break;
+        if (acc.type === "FULL") {
+          if (acc.status !== "AVAILABLE") continue;
+          const claimed = await db.update(accounts).set({ status: "RENTED", updatedAt: now })
+            .where(and(eq(accounts.id, acc.id), eq(accounts.status, "AVAILABLE"))).returning();
+          if (claimed.length) { claimedAcc = claimed[0]; break; }
         }
+        // حسابات البروفايلات لا تُسحب تلقائياً أبداً — تتطلب اختياراً يدوياً (requestedProfileId)
       }
     }
 

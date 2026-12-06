@@ -1,8 +1,9 @@
 import { db } from "@/db";
 import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts } from "@/db/schema";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, inArray } from "drizzle-orm";
 import bcrypt from "bcryptjs";
-import { requireAdmin, audit, jsonError } from "@/lib/auth";
+import { requireAdmin, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
+import { cleanPhone, phoneVariants } from "@/lib/constants";
 import { normalizeRole, isAdminRole } from "@/lib/roles";
 import { encryptText } from "@/lib/crypto";
 import { ensureSeeded } from "@/lib/seed";
@@ -174,11 +175,16 @@ export async function POST(req: Request) {
     }
 
     if (action === "upsertCustomer") {
-      const name = String(b.name || "").trim(); const phone = String(b.phone || "").replace(/\s/g, "").trim();
+      const name = String(b.name || "").trim();
+      // تنظيف تلقائي لأرقام أي دولة: مسافات/شرطات/+ و00 في البداية — بدون قيود على الدولة
+      const phone = cleanPhone(String(b.phone || ""));
       if (!name || !phone) return jsonError("اسم العميل ورقم هاتفه مطلوبان");
-      if (!/^\+?\d{7,15}$/.test(phone)) return jsonError("رقم الهاتف غير صالح (أرقام فقط، 7-15 خانة)");
+      if (!/^\d{7,15}$/.test(phone)) return jsonError("رقم الهاتف غير صالح (أرقام فقط، 7-15 خانة)");
+      // البحث عن تكرار يشمل الأرقام القديمة المسجلة بصيغ +… أو 00…
       const dup = await db.select({ id: customers.id }).from(customers)
-        .where(b.id ? and(eq(customers.phone, phone), ne(customers.id, Number(b.id))) : eq(customers.phone, phone)).limit(1);
+        .where(b.id
+          ? and(inArray(customers.phone, phoneVariants(phone)), ne(customers.id, Number(b.id)))
+          : inArray(customers.phone, phoneVariants(phone))).limit(1);
       if (dup.length) return jsonError("يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
       if (b.id) {
         await db.update(customers).set({ name, phone, notes: b.notes !== undefined ? String(b.notes) : undefined }).where(eq(customers.id, Number(b.id)));
@@ -193,6 +199,13 @@ export async function POST(req: Request) {
       const id = Number(b.id);
       if (!id) return jsonError("مستخدم غير صالح");
       if (id === admin.id) return jsonError("لا يمكنك حذف حسابك وأنت داخل النظام");
+      // الحذف النهائي لمستخدم يتطلب كلمة مرور المدير المسجل للدخول حالياً
+      const adminPassword = String(b.adminPassword || "");
+      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
+      if (!(await verifyAdminPassword(admin, adminPassword))) {
+        await audit(admin, "USER_DELETE_REJECTED", "users", id, "محاولة حذف مستخدم بكلمة مرور مدير خاطئة");
+        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
+      }
       const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
       if (!target) return jsonError("المستخدم غير موجود", 404);
       if (isAdminRole(target.role)) {

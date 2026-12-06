@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { AlarmClock, BellRing, Check, CheckCheck, ChevronDown, KeyRound, MessageCircle, Play, ReceiptText, ScanLine, UserMinus, X } from "lucide-react";
-import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, waLink, daysLeft } from "@/lib/client";
+import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, openWhatsApp, daysLeft } from "@/lib/client";
 import { Badge, Empty, Modal, ReceiptButton, Spinner } from "@/components/ui";
 
 const RENTALS_URL = "/api/rentals?view=all";
@@ -206,9 +206,9 @@ export default function InboxPage() {
           <div className="flex-1 text-[13px] font-bold text-emerald-200">
             ✓ رسالة التفعيل جاهزة. أرسلها للعميل الآن عبر واتساب (أو عبر «مبيعاتي» → عرض بيانات الحساب).
           </div>
-          <a href={waLink(lastActivation.customerPhone, lastActivation.whatsappMessage)} target="_blank" rel="noreferrer" className="btn-ghost text-xs border-[#1fa855]/40 bg-[#1fa855]/20 text-emerald-100">
+          <button type="button" onClick={() => openWhatsApp(lastActivation.customerPhone, lastActivation.whatsappMessage)} className="btn-ghost text-xs border-[#1fa855]/40 bg-[#1fa855]/20 text-emerald-100">
             <MessageCircle size={15} /> إرسال عبر واتساب
-          </a>
+          </button>
           <button onClick={() => setLastActivation(null)} className="text-slate-400 hover:text-white"><X size={16} /></button>
         </div>
       )}
@@ -316,7 +316,7 @@ export default function InboxPage() {
                 <div className="text-[13px] font-semibold text-slate-500">الحساب <span dir="ltr" className="font-mono">{r.accountEmail}</span> — بروفايل {r.profileNo} • انتهى {fmtDate(r.endDate)}</div>
                 <div className="text-xs font-semibold text-slate-400">اذهب للمنصة واحذف بروفايل العميل يدوياً، ثم اضغط الزر. لا تغيّر كلمة المرور — بقية البروفايلات تعمل.</div>
               </div>
-              <a href={waLink(r.customerPhone, `مرحباً ${r.customerName}، انتهى اشتراكك في ${r.platformName}. للتجديد حوّل المبلغ وأرسل السند وسنفعّله فوراً — مايسترو كي`)} target="_blank" rel="noreferrer" className="btn-ghost text-xs"><MessageCircle size={15} className="text-[#1fa855]" /> إشعار العميل</a>
+              <button type="button" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName}، انتهى اشتراكك في ${r.platformName}. للتجديد حوّل المبلغ وأرسل السند وسنفعّله فوراً — مايسترو كي`)} className="btn-ghost text-xs"><MessageCircle size={15} className="text-[#1fa855]" /> إشعار العميل</button>
               <button disabled={busy} onClick={() => act({ action: "freeProfile", rentalId: r.id }, `تم تحرير بروفايل ${r.customerName} وإعادته للبيع`)} className="btn-danger text-xs"><UserMinus size={15} /> تمت إزالة العميل من البروفايل ✓</button>
             </div>
           ))}</div>
@@ -337,9 +337,9 @@ export default function InboxPage() {
                     انتهى: {fmtDate(r.endDate)}
                   </div>
                 </div>
-                <a href={waLink(r.customerPhone, `مرحباً ${r.customerName}، انتهى اشتراكك في ${r.platformName}. للتجديد تواصل معنا — مايسترو كي`)} target="_blank" rel="noreferrer" className="btn-ghost text-xs">
+                <button type="button" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName}، انتهى اشتراكك في ${r.platformName}. للتجديد تواصل معنا — مايسترو كي`)} className="btn-ghost text-xs">
                   <MessageCircle size={15} className="text-[#1fa855]" /> إشعار العميل
-                </a>
+                </button>
                 <button disabled={busy} onClick={() => act({ action: "freeProfile", rentalId: r.id }, `تمت أرشفة اشتراك ${r.customerName}`)} className="btn-danger text-xs">
                   <Check size={15} /> أرشفة وإغلاق الاشتراك ✓
                 </button>
@@ -380,7 +380,7 @@ export default function InboxPage() {
                 <div className="text-[13px] font-semibold text-slate-500">ينتهي {fmtDate(r.endDate)} (بقي {daysLeft(r.endDate)} يوم) • <span dir="ltr">{r.customerPhone}</span></div>
               </div>
               {r.whatsappAlertSent ? <Badge tone="blue">أُرسل التنبيه التلقائي ✓ {fmtDate(r.whatsappAlertSentAt)}</Badge> : <Badge tone="amber">لم يُرسل بعد</Badge>}
-              <button disabled={busy} onClick={async () => { const d = await act({ action: "sendWhatsapp", rentalId: r.id }, `تم تجهيز/إرسال تنبيه ${r.customerName}`); if (d?.message && d?.phone) window.open(waLink(d.phone, d.message), "_blank"); }} className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-3.5 py-2.5 text-sm font-extrabold text-white hover:bg-[#178a45]"><MessageCircle size={16} /> إرسال واتساب الآن</button>
+              <button disabled={busy} onClick={async () => { const d = await act({ action: "sendWhatsapp", rentalId: r.id }, `تم تجهيز/إرسال تنبيه ${r.customerName}`); if (d?.message && d?.phone) openWhatsApp(d.phone, d.message); }} className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-3.5 py-2.5 text-sm font-extrabold text-white hover:bg-[#178a45]"><MessageCircle size={16} /> إرسال واتساب الآن</button>
             </div>
           ))}</div>
         )}

@@ -135,6 +135,13 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
       console.error("[daily-job] expiry-warnings section failed:", e instanceof Error ? e.message : e);
     }
   }
+  // C) تنظيف البروفايلات اليتيمة (محجوزة بدون زبون) — يعيدها AVAILABLE دون حذف بيانات
+  let orphanFreed = 0;
+  try {
+    const res = await cleanupOrphanProfiles();
+    orphanFreed = res.freed;
+  } catch {}
+
   if (endedCount > 0 || alertsSent > 0) {
     try {
       const { notifyAdmin } = await import("./notify");
@@ -150,7 +157,7 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
     } catch {}
   }
 
-  return { endedCount, alertsSent, ranAt: now.toISOString() };
+  return { endedCount, alertsSent, orphanFreed, ranAt: now.toISOString() };
 }
 
 export async function accountOccupancy(accountId: number) {
@@ -158,4 +165,83 @@ export async function accountOccupancy(accountId: number) {
   const active = await db.select({ id: rentals.id }).from(rentals)
     .where(and(eq(rentals.accountId, accountId), inArray(rentals.status, ["ACTIVE", "ENDED"])));
   return { profiles: profs, used: profs.filter((p) => p.isOccupied).length, activeOrEnded: active.length };
+}
+
+/**
+ * تنظيف البروفايلات اليتيمة (محجوزة بدون زبون):
+ * بروفايل يظهر محجوزاً (isOccupied=true أو status=SOLD) لكن لا يوجد اشتراك
+ * نشط/منتهٍ يربطه (rentals.profileId) ولا اشتراك نشط يشير إليه عبر currentRentalId.
+ * يُعيده إلى AVAILABLE فقط — لا يحذف أي بيانات، ولا يمس البروفايلات المرتبطة باشتراكات حقيقية.
+ * آمن للتشغيل التلقائي في runDailyJob وللتشغيل اليدوي من لوحة التحكم.
+ */
+export async function cleanupOrphanProfiles(): Promise<{ freed: number; freedIds: number[] }> {
+  try {
+    const occupied = await db.select({
+      id: profiles.id,
+      accountId: profiles.accountId,
+      profileNo: profiles.profileNo,
+      currentRentalId: profiles.currentRentalId,
+    }).from(profiles).where(inArray(profiles.status, ["SOLD"]));
+
+    // أيضاً البروفايلات ذات isOccupied=true لكن status غير SOLD (حالات قديمة غير متسقة)
+    const occupiedFlag = await db.select({
+      id: profiles.id,
+      accountId: profiles.accountId,
+      profileNo: profiles.profileNo,
+      currentRentalId: profiles.currentRentalId,
+    }).from(profiles).where(eq(profiles.isOccupied, true));
+
+    const seen = new Map<number, { id: number; accountId: number; profileNo: number; currentRentalId: number | null }>();
+    for (const p of [...occupied, ...occupiedFlag]) seen.set(p.id, p);
+    if (seen.size === 0) return { freed: 0, freedIds: [] };
+
+    const ids = Array.from(seen.keys());
+    // الحالات التي يبقى فيها البروفايل محجوزاً legally (بما فيها اشتراكات مدى الحياة المكتملة)
+    const HELD_STATUSES = ["ACTIVE", "ENDED", "COMPLETED"];
+    // الاشتراكات التي تربط بروفايلاً فعلياً
+    const linked = await db.select({ profileId: rentals.profileId, id: rentals.id })
+      .from(rentals)
+      .where(and(inArray(rentals.profileId, ids), inArray(rentals.status, HELD_STATUSES)));
+    const linkedProfileIds = new Set(linked.map((r) => r.profileId).filter((v): v is number => typeof v === "number"));
+    const linkedRentalIds = new Set(linked.map((r) => r.id));
+
+    // الاشتراكات التي تشير إليها currentRentalId
+    const currentIds = Array.from(new Set(Array.from(seen.values()).map((p) => p.currentRentalId).filter((v): v is number => typeof v === "number")));
+    let activeCurrent = new Set<number>();
+    if (currentIds.length) {
+      const rows = await db.select({ id: rentals.id }).from(rentals)
+        .where(and(inArray(rentals.id, currentIds), inArray(rentals.status, HELD_STATUSES)));
+      activeCurrent = new Set(rows.map((r) => r.id));
+    }
+
+    const orphans = Array.from(seen.values()).filter((p) => {
+      if (linkedProfileIds.has(p.id)) return false;
+      if (p.currentRentalId != null && activeCurrent.has(p.currentRentalId)) return false;
+      if (p.currentRentalId != null && linkedRentalIds.has(p.currentRentalId)) return false;
+      return true;
+    });
+
+    if (orphans.length === 0) return { freed: 0, freedIds: [] };
+
+    const freedIds: number[] = [];
+    for (const p of orphans) {
+      await db.update(profiles).set({
+        isOccupied: false,
+        currentRentalId: null,
+        status: "AVAILABLE",
+        soldAt: null,
+        soldBy: null,
+      }).where(eq(profiles.id, p.id));
+      freedIds.push(p.id);
+    }
+
+    // تحديث حالة الحسابات المتأثرة
+    const accountIds = Array.from(new Set(orphans.map((p) => p.accountId)));
+    await Promise.all(accountIds.map((id) => refreshAccountStatus(id).catch(() => {})));
+
+    return { freed: freedIds.length, freedIds };
+  } catch (e) {
+    console.error("[cleanup-orphan-profiles] failed:", e instanceof Error ? e.message : e);
+    return { freed: 0, freedIds: [] };
+  }
 }
