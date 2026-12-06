@@ -41,7 +41,7 @@ export async function GET(req: Request) {
     }
 
     if (view === "dashboard") {
-      const [job, accs, allRentals, pays, [custCountRow], allUsers] = await Promise.all([
+      const [job, accs, allRentals, pays, [custCountRow], allUsers, creditSalesRows] = await Promise.all([
         runDailyJob({ sendAlerts: false }),
         db.select({
           id: accounts.id,
@@ -74,6 +74,26 @@ export async function GET(req: Request) {
           username: users.username,
           role: users.role,
         }).from(users),
+        // المبيعات الآجلة / المعلّقة: بيع آجل بانتظار سداد المدير (يُقيَّد في الحسابات النهائية بعد التأكيد)
+        db.select({
+          id: payments.id,
+          rentalId: payments.rentalId,
+          amount: payments.amount,
+          transactionRef: payments.transactionRef,
+          createdAt: payments.createdAt,
+          sellerName: users.displayName,
+          sellerUsername: users.username,
+          customerName: customers.name,
+          customerPhone: customers.phone,
+          platformName: platforms.name,
+          endDate: rentals.endDate,
+        }).from(payments)
+          .innerJoin(rentals, eq(payments.rentalId, rentals.id))
+          .innerJoin(customers, eq(rentals.customerId, customers.id))
+          .innerJoin(platforms, eq(rentals.platformId, platforms.id))
+          .leftJoin(users, eq(payments.createdBy, users.id))
+          .where(and(eq(payments.isCredit, true), eq(payments.status, "PENDING")))
+          .orderBy(desc(payments.createdAt)),
       ]);
 
       const now = Date.now();
@@ -200,6 +220,7 @@ export async function GET(req: Request) {
           todaySalesCount: todayRentals.length,
           staffReconciliation,
         },
+        creditSales: creditSalesRows,
       });
     }
 
@@ -286,6 +307,9 @@ export async function GET(req: Request) {
           isActive: users.isActive,
           lastLoginAt: users.lastLoginAt,
           createdAt: users.createdAt,
+          allowBankSale: users.allowBankSale,
+          allowWalletSale: users.allowWalletSale,
+          allowCreditSale: users.allowCreditSale,
         }).from(users).orderBy(users.id),
         db.select({ userId: walletBalances.userId, balance: walletBalances.balance }).from(walletBalances),
         db.select().from(platforms).orderBy(platforms.id),

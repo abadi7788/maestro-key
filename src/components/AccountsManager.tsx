@@ -25,7 +25,12 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
     name: string;
     currentPin?: string;
     accountEmail?: string;
+    profileNo?: number;
+    customerName?: string;
+    email?: string;
   } | null>(null);
+  // تأكيد قبل الاسترجاع من سلة المحذوفات (لا يتم الاسترجاع مباشرة)
+  const [restoreTarget, setRestoreTarget] = useState<{ id: number; email?: string; name: string } | null>(null);
   const [reclaimPin, setReclaimPin] = useState("");
   const [reclaimReason, setReclaimReason] = useState("");
 
@@ -306,6 +311,9 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                                 name: `${a.platformName} — ${p.name || `بروفايل ${p.profileNo}`}`,
                                 currentPin: p.pin || "",
                                 accountEmail: a.email,
+                                profileNo: p.profileNo,
+                                customerName: p.rental?.customerName,
+                                email: a.email,
                               });
                               setReclaimPin(p.pin || "");
                               setReclaimReason("استرجاع البروفايل للبيع وتحديث الـ PIN");
@@ -393,6 +401,8 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                               id: a.id,
                               name: `${a.platformName} — ${a.email || `حساب #${a.id}`}`,
                               accountEmail: a.email,
+                              email: a.email,
+                              customerName: a.currentRentals?.[0]?.customerName,
                             });
                             setReclaimPin("");
                             setReclaimReason("استرجاع الحساب بالكامل للمخزون");
@@ -409,7 +419,7 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                     </>
                   ) : (
                     <>
-                      <button disabled={busy} onClick={() => act({ action: "restore", accountId: a.id }, "تم استرجاع الحساب إلى المخزون")} className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"><RotateCcw size={15} /> استرجاع للمخزون</button>
+                      <button disabled={busy} onClick={() => setRestoreTarget({ id: a.id, email: a.email, name: a.email || `حساب #${a.id}` })} className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-extrabold text-white hover:bg-emerald-700"><RotateCcw size={15} /> استرجاع للمخزون</button>
                       <button disabled={busy} onClick={() => { if (confirm("⚠️ حذف نهائي لا يمكن التراجع عنه. متأكد؟")) { const pw = prompt("🔐 أدخل كلمة مرور المدير لتأكيد الحذف النهائي:"); if (pw) act({ action: "permanentDelete", accountId: a.id, adminPassword: pw }, "تم الحذف النهائي"); } }} className="btn-danger px-3 py-2 text-xs"><XOctagon size={15} /> حذف نهائي</button>
                       {a.totalRentals > 0 && <span className="self-center text-[11px] font-bold text-slate-400">الحذف النهائي محظور لوجود سجل إيجارات مالي</span>}
                     </>
@@ -642,8 +652,21 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
       >
         <div className="space-y-4">
           <div className="rounded-2xl border border-amber-400/20 bg-amber-400/10 p-3.5 text-xs font-semibold leading-relaxed text-amber-200">
-            أنت بصدد استرجاع <b className="text-white">{reclaimTarget?.name}</b> إلى حالة <b className="text-emerald-300">«متاح للبيع»</b> فوراً.
-            سيتم إغلاق أي اشتراك سابق مرتبط به، وتوثيق سبب الاسترجاع في سجل العمليات والتدقيق.
+            <div className="mb-2 space-y-1">
+              <div>الملف / الحساب: <b className="text-white">{reclaimTarget?.name}</b></div>
+              {reclaimTarget?.profileNo != null && (
+                <div>رقم الملف: <b className="text-white">#{reclaimTarget.profileNo}</b></div>
+              )}
+              {(reclaimTarget?.email || reclaimTarget?.accountEmail) && (
+                <div dir="ltr" className="text-left">الإيميل: <b className="text-white">{reclaimTarget?.email || reclaimTarget?.accountEmail}</b></div>
+              )}
+              {reclaimTarget?.customerName && (
+                <div>المشترك الحالي: <b className="text-white">{reclaimTarget.customerName}</b></div>
+              )}
+            </div>
+            <b className="text-white">هل أنت متأكد من استرجاع هذا الملف وتحريره؟</b>
+            <br />
+            سيُحرَّر إلى حالة <b className="text-emerald-300">«متاح للبيع»</b> فوراً، ويُغلق أي اشتراك سابق مرتبط به، ويُوثَّق السبب في سجل التدقيق.
           </div>
 
           {reclaimTarget?.type === "PROFILE" && (
@@ -688,11 +711,11 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
               }}
               className="btn-gold flex-1"
             >
-              تأكيد الاسترجاع والاعتماد فوراً
+              {busy ? "جارِ الاسترجاع..." : "تأكيد الاسترجاع"}
             </button>
-            <button 
-              type="button" 
-              onClick={() => setReclaimTarget(null)} 
+            <button
+              type="button"
+              onClick={() => setReclaimTarget(null)}
               className="btn-ghost"
             >
               إلغاء
@@ -700,6 +723,45 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
           </div>
         </div>
       </Modal>
+
+      {/* مودال تأكيد الاسترجاع من سلة المحذوفات — لا يتم الاسترجاع مباشرة */}
+      <Modal
+        open={!!restoreTarget}
+        onClose={() => setRestoreTarget(null)}
+        title="↩️ استرجاع الحساب إلى المخزون"
+      >
+        {restoreTarget && (
+          <div className="space-y-4">
+            <div className="rounded-2xl border border-amber-400/20 bg-amber-400/10 p-3.5 text-xs font-semibold leading-relaxed text-amber-200">
+              <div className="mb-2 space-y-1">
+                <div>الملف / الحساب: <b className="text-white">{restoreTarget.name}</b></div>
+                {restoreTarget.email && (
+                  <div dir="ltr" className="text-left">الإيميل: <b className="text-white">{restoreTarget.email}</b></div>
+                )}
+              </div>
+              <b className="text-white">هل أنت متأكد من استرجاع هذا الملف وتحريره؟</b>
+              <br />
+              سيُعاد الحساب إلى المخزون بحالة <b className="text-emerald-300">«متاح للبيع»</b> فوراً ويُوثَّق في سجل التدقيق.
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  const ok = await act({ action: "restore", accountId: restoreTarget.id }, "تم استرجاع الحساب إلى المخزون");
+                  if (ok) setRestoreTarget(null);
+                }}
+                className="btn-gold flex-1"
+              >
+                {busy ? "جارِ الاسترجاع..." : "تأكيد الاسترجاع"}
+              </button>
+              <button type="button" onClick={() => setRestoreTarget(null)} className="btn-ghost">
+                إلغاء
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
-}    
+}

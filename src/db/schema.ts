@@ -16,6 +16,10 @@ export const users = pgTable("users", {
   email: varchar("email", { length: 180 }),
   avatarUrl: text("avatar_url"),
   permissions: text("permissions"),
+  // صلاحيات طرق البيع لكل موظف (بيع آجل/محفظة/سند بنكي)
+  allowBankSale: boolean("allow_bank_sale").notNull().default(true),
+  allowWalletSale: boolean("allow_wallet_sale").notNull().default(true),
+  allowCreditSale: boolean("allow_credit_sale").notNull().default(false),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -168,6 +172,8 @@ export const payments = pgTable("payments", {
   receiptHash: varchar("receipt_hash", { length: 128 }),
   // PENDING | CONFIRMED | REJECTED
   status: varchar("status", { length: 20 }).notNull().default("PENDING"),
+  // بيع آجل (الدفع لاحقاً) — يُقيَّد مؤقتاً حتى يؤكد المدير السداد
+  isCredit: boolean("is_credit").notNull().default(false),
   reviewedBy: integer("reviewed_by").references(() => users.id),
   reviewedAt: timestamp("reviewed_at"),
   rejectionReason: text("rejection_reason"),
