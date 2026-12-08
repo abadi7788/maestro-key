@@ -54,7 +54,6 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
 
   // Hard delete rental modal with admin password verification
   const [deleteRental, setDeleteRental] = useState<any>(null);
-  const [deletePassword, setDeletePassword] = useState("");
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteErr, setDeleteErr] = useState("");
 
@@ -93,7 +92,6 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
   function openDeleteModal(r: any) {
     setDeleteRental(r);
     setDeleteErr("");
-    setDeletePassword("");
   }
 
   async function openCreds(r: any) {
@@ -914,7 +912,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
         )}
       </Modal>
 
-      {/* مودال الحذف النهائي بحماية كلمة مرور المدير */}
+      {/* مودال الحذف النهائي */}
       <Modal open={!!deleteRental} onClose={() => setDeleteRental(null)} title="⚠️ حذف نهائي للاشتراك (Hard Delete)">
         {deleteRental && (
           <div className="space-y-4">
@@ -930,28 +928,16 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
               المنصة: <b className="text-white">{deleteRental.platformName}</b> — رقم العملية #{deleteRental.id}
             </div>
             {deleteErr && <div className="rounded-xl border border-red-500/20 bg-red-500/10 p-3 text-xs font-bold text-red-300">⚠️ {deleteErr}</div>}
-            <div>
-              <label className="label">🔐 كلمة مرور المدير للتأكيد (Admin Password)</label>
-              <input
-                type="password"
-                required
-                className="field"
-                placeholder="أدخل كلمة مرور حسابك كمدير لتأكيد الحذف"
-                value={deletePassword}
-                onChange={(e) => setDeletePassword(e.target.value)}
-              />
-            </div>
             <div className="flex gap-2 pt-2">
               <button
                 type="button"
-                disabled={deleteBusy || !deletePassword}
+                disabled={deleteBusy}
                 onClick={async () => {
                   setDeleteBusy(true);
                   setDeleteErr("");
                   const currentUrl = buildUrl(status, payStatus);
                   const prevRows = rows ? [...rows] : null;
                   const target = deleteRental;
-                  const pw = deletePassword;
 
                   try {
                     await api("/api/actions", {
@@ -959,7 +945,6 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       body: JSON.stringify({
                         action: "hardDeleteRental",
                         rentalId: target.id,
-                        adminPassword: pw,
                       }),
                     });
                     if (rows) {
@@ -969,7 +954,6 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     }
                     setMsg("✓ تم حذف الاشتراك نهائياً من قاعدة البيانات");
                     setDeleteRental(null);
-                    setDeletePassword("");
                     invalidateCache("/api/admin-data");
                     invalidateCache("/api/accounts");
                     invalidateCache("/api/meta");
@@ -979,14 +963,14 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       setRows(prevRows);
                       setCached(currentUrl, { rentals: prevRows, platforms: platformsList });
                     }
-                    setDeleteErr(err.message || "كلمة مرور المدير غير صحيحة أو تعذر الحذف");
+                    setDeleteErr(err.message || "تعذر الحذف");
                   } finally {
                     setDeleteBusy(false);
                   }
                 }}
                 className="btn-danger flex-1 py-2.5 text-xs font-black bg-red-600 hover:bg-red-700"
               >
-                {deleteBusy ? "جارِ التحقق والحذف..." : "تأكيد الحذف النهائي"}
+                {deleteBusy ? "جارِ الحذف..." : "تأكيد الحذف النهائي"}
               </button>
               <button type="button" onClick={() => setDeleteRental(null)} className="btn-ghost py-2.5 text-xs">
                 إلغاء

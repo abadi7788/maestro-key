@@ -2,7 +2,7 @@ import { db } from "@/db";
 import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts } from "@/db/schema";
 import { and, eq, ne, inArray } from "drizzle-orm";
 import bcrypt from "bcryptjs";
-import { requireAdmin, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
+import { requireAdmin, audit, jsonError } from "@/lib/auth";
 import { cleanPhone, phoneVariants } from "@/lib/constants";
 import { normalizeRole, isAdminRole } from "@/lib/roles";
 import { encryptText } from "@/lib/crypto";
@@ -207,13 +207,6 @@ export async function POST(req: Request) {
       const id = Number(b.id);
       if (!id) return jsonError("مستخدم غير صالح");
       if (id === admin.id) return jsonError("لا يمكنك حذف حسابك وأنت داخل النظام");
-      // الحذف النهائي لمستخدم يتطلب كلمة مرور المدير المسجل للدخول حالياً
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
-      if (!(await verifyAdminPassword(admin, adminPassword))) {
-        await audit(admin, "USER_DELETE_REJECTED", "users", id, "محاولة حذف مستخدم بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
-      }
       const [target] = await db.select().from(users).where(eq(users.id, id)).limit(1);
       if (!target) return jsonError("المستخدم غير موجود", 404);
       if (isAdminRole(target.role)) {

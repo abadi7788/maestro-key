@@ -44,44 +44,6 @@ export function jsonError(message: string, status = 400) {
   return Response.json({ error: message }, { status });
 }
 
-/**
- * التحقق من كلمة مرور المدير الحالي للحذف النهائي.
- * يتحقق فعلياً من `passwordHash` المخزنة لحساب المدير المسجل للدخول حالياً،
- * ويدعم: bcrypt ($2a$/$2b$/$2y$) + نص صريح قديم + قيمة مشفرة بـ encryptText (v1:).
- * لا يرمي استثناءً أبداً — يعيد false عند أي خطأ حتى لا يتحول الفشل إلى 500.
- */
-export async function verifyAdminPassword(
-  user: { passwordHash?: string | null } | null | undefined,
-  candidate: unknown
-): Promise<boolean> {
-  const plain = String(candidate ?? "").trim();
-  if (!plain || !user?.passwordHash) return false;
-  const stored = String(user.passwordHash).trim();
-  if (!stored) return false;
-
-  // 1) bcrypt — الطريقة القياسية الحالية
-  if (/^\$2[aby]\$/.test(stored)) {
-    try {
-      return await bcrypt.compare(plain, stored);
-    } catch {
-      return false;
-    }
-  }
-
-  // 2) قيمة مشفرة بـ encryptText (v1:...) — فك التشفير ثم مقارنة
-  if (stored.startsWith("v1:")) {
-    try {
-      const decrypted = decryptText(stored);
-      if (!decrypted) return false;
-      return timingSafeEqualStr(decrypted, plain);
-    } catch {
-      return false;
-    }
-  }
-
-  // 3) نص صريح قديم (حسابات قديمة قبل bcrypt) — مقارنة آمنة زمنياً
-  return timingSafeEqualStr(stored, plain);
-}
 
 function timingSafeEqualStr(a: string, b: string): boolean {
   const ba = Buffer.from(a, "utf8");
