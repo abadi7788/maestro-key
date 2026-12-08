@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { requireUser, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
+import { requireUser, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
 import { formatDate, renderTemplate, cleanPhone, phoneVariants } from "@/lib/constants";
@@ -402,19 +402,10 @@ export async function POST(req: Request) {
       return Response.json({ ok: true, message: "تم استرجاع الاشتراك وتحرير الحساب/البروفايل في المخزون وتسوية السجل المالي بنجاح" });
     }
 
-    // ---------- Hard delete rental (admin only with password check) ----------
+    // ---------- Hard delete rental (admin only) ----------
     if (action === "hardDeleteRental") {
       if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
       const rentalId = Number(b.rentalId);
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
-
-      // التحقق من كلمة مرور المدير المسجل للدخول حالياً (bcrypt أو نصية حسب تخزين users)
-      const validPw = await verifyAdminPassword(user, adminPassword);
-      if (!validPw) {
-        await audit(user, "HARD_DELETE_REJECTED", "rentals", rentalId, "محاولة حذف اشتراك بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
-      }
 
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("الاشتراك غير موجود", 404);
@@ -453,7 +444,7 @@ export async function POST(req: Request) {
       await db.delete(whatsappLogs).where(eq(whatsappLogs.rentalId, rentalId));
       await db.delete(rentals).where(eq(rentals.id, rentalId));
 
-      await audit(user, "RENTAL_HARD_DELETED", "rentals", rentalId, `تم حذف الاشتراك #${rentalId} نهائياً بعد التحقق من كلمة مرور المدير`);
+      await audit(user, "RENTAL_HARD_DELETED", "rentals", rentalId, `تم حذف الاشتراك #${rentalId} نهائياً من قاعدة البيانات`);
       return Response.json({ ok: true, message: "تم حذف الاشتراك وسجلاته نهائياً من قاعدة البيانات" });
     }
 
@@ -613,28 +604,14 @@ export async function POST(req: Request) {
     }
     if (action === "permanentDelete") {
       const accountId = Number(b.accountId);
-      // الحذف النهائي يتطلب كلمة مرور المدير المسجل للدخول حالياً
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
-      if (!(await verifyAdminPassword(user, adminPassword))) {
-        await audit(user, "PERMANENT_DELETE_REJECTED", "accounts", accountId, "محاولة حذف حساب نهائياً بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
-      }
       const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
       if (hasRentals.length) return jsonError("لا يمكن الحذف النهائي لحساب له سجل إيجارات — يبقى في المحذوفات حفاظاً على السجل المالي", 409);
       await db.delete(profiles).where(eq(profiles.accountId, accountId));
       await db.delete(accounts).where(eq(accounts.id, accountId));
-      await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات بعد التحقق من كلمة مرور المدير");
+      await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات");
       return Response.json({ ok: true });
     }
     if (action === "emptyTrash") {
-      // الإفراغ النهائي يتطلب كلمة مرور المدير
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد إفراغ السلة");
-      if (!(await verifyAdminPassword(user, adminPassword))) {
-        await audit(user, "TRASH_EMPTY_REJECTED", "accounts", null, "محاولة إفراغ السلة بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض العملية", 403);
-      }
       const trashed = await db.select({ id: accounts.id, email: accounts.email }).from(accounts).where(eq(accounts.isDeleted, true));
       let deletedCount = 0;
       let keptCount = 0;
@@ -795,13 +772,6 @@ export async function POST(req: Request) {
     // ---------- Delete an EXPIRED account directly (expired master validity) ----------
     if (action === "deleteExpired") {
       const accountId = Number(b.accountId);
-      // الحذف النهائي لحساب منتهي يتطلب كلمة مرور المدير أيضاً
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
-      if (!(await verifyAdminPassword(user, adminPassword))) {
-        await audit(user, "EXPIRED_DELETE_REJECTED", "accounts", accountId, "محاولة حذف حساب منتهي بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
-      }
       const [acc] = await db.select().from(accounts).where(eq(accounts.id, accountId)).limit(1);
       if (!acc) return jsonError("حساب غير موجود", 404);
       if (!acc.expiryDate || new Date(acc.expiryDate) >= new Date()) return jsonError("هذا الحساب لم ينتهِ بعد — لا يمكن حذفه كمُنتهٍ", 409);

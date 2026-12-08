@@ -1171,8 +1171,7 @@ export default function SettingsPage() {
                           <button
                             onClick={() => {
                               if (confirm(`حذف حساب ${u.displayName} نهائياً؟`)) {
-                                const pw = prompt("🔐 أدخل كلمة مرور المدير لتأكيد الحذف النهائي:");
-                                if (pw) manage({ action: "deleteUser", id: u.id, adminPassword: pw }, `تم حذف الحساب ${u.displayName}`);
+                                manage({ action: "deleteUser", id: u.id }, `تم حذف الحساب ${u.displayName}`);
                               }
                             }}
                             className="btn-danger px-2.5 py-1.5 text-xs"
