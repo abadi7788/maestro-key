@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, customers, platforms, settings, whatsappLogs } from "@/db/schema";
-import { and, eq, lt, inArray } from "drizzle-orm";
+import { and, eq, lt, inArray, isNotNull, or } from "drizzle-orm";
 import { renderTemplate, formatDate, addDays } from "./constants";
 
 export async function getSetting(key: string, fallback = "") {
@@ -142,6 +142,13 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
     orphanFreed = res.freed;
   } catch {}
 
+  // D) مطابقة سريعة: أي بروفايل مرتبط باشتراك حامل يصبح محجوزاً فوراً ولا يُعرض كمقعد متاح (بدون حذف أي بيانات)
+  let reconciled = 0;
+  try {
+    const res = await reconcileProfileOccupation();
+    reconciled = res.occupied + res.cleared;
+  } catch {}
+
   if (endedCount > 0 || alertsSent > 0) {
     try {
       const { notifyAdmin } = await import("./notify");
@@ -157,7 +164,7 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
     } catch {}
   }
 
-  return { endedCount, alertsSent, orphanFreed, ranAt: now.toISOString() };
+  return { endedCount, alertsSent, orphanFreed, reconciled, ranAt: now.toISOString() };
 }
 
 export async function accountOccupancy(accountId: number) {
@@ -243,5 +250,91 @@ export async function cleanupOrphanProfiles(): Promise<{ freed: number; freedIds
   } catch (e) {
     console.error("[cleanup-orphan-profiles] failed:", e instanceof Error ? e.message : e);
     return { freed: 0, freedIds: [] };
+  }
+}
+
+/**
+ * مطابقة سريعة بين الاشتراكات والبروفايلات (الاتجاه العكسي لتنظيف اليتيم):
+ * 1) أي بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل (عبر rentals.profileId أو profiles.currentRentalId)
+ *    يُجعل محجوزاً فوراً مع تخزين اسم العميل وتاريخ الانتهاء على صف البروفايل —
+ *    لا يُعرض أبداً كمقعد متاح ولا يمكن حجزه مجدداً.
+ * 2) أي بروفايل متاح فعلياً يحمل بقايا تخصيص قديمة (اسم/تاريخ/ربط) تُصفَّر.
+ * لا يحذف أي بيانات — تحديثات فقط، وينطبق على قاعدتي Supabase وNeon عبر نفس db.
+ */
+export async function reconcileProfileOccupation(): Promise<{ occupied: number; cleared: number }> {
+  try {
+    const HELD_STATUSES = ["ACTIVE", "ENDED", "COMPLETED"];
+    let occupied = 0;
+    let cleared = 0;
+
+    // (1) الاشتراكات الحاملة لبروفايلات → تشغيل صفوفها
+    const held = await db.select({
+      id: rentals.id,
+      profileId: rentals.profileId,
+      endDate: rentals.endDate,
+      customerName: customers.name,
+    }).from(rentals)
+      .innerJoin(customers, eq(rentals.customerId, customers.id))
+      .where(and(inArray(rentals.status, HELD_STATUSES), isNotNull(rentals.profileId)));
+
+    const byProfile = new Map<number, { id: number; endDate: Date; customerName: string }>();
+    for (const h of held) {
+      if (h.profileId != null) byProfile.set(h.profileId, { id: h.id, endDate: h.endDate, customerName: h.customerName });
+    }
+
+    // + الاتجاه الآخر: بروفايل يشير إلى اشتراك حامل عبر currentRentalId
+    const heldIds = held.map((h) => h.id);
+    if (heldIds.length > 0) {
+      const heldById = new Map(held.map((h) => [h.id, h] as const));
+      const pointed = await db.select({ id: profiles.id, currentRentalId: profiles.currentRentalId })
+        .from(profiles).where(inArray(profiles.currentRentalId, heldIds));
+      for (const p of pointed) {
+        const h = p.currentRentalId != null ? heldById.get(p.currentRentalId) : undefined;
+        if (h) byProfile.set(p.id, { id: h.id, endDate: h.endDate, customerName: h.customerName });
+      }
+    }
+
+    const pids = Array.from(byProfile.keys());
+    if (pids.length > 0) {
+      const rows = await db.select({
+        id: profiles.id, currentRentalId: profiles.currentRentalId, isOccupied: profiles.isOccupied,
+        status: profiles.status, customerName: profiles.customerName, endDate: profiles.endDate,
+      }).from(profiles).where(inArray(profiles.id, pids));
+      for (const p of rows) {
+        const h = byProfile.get(p.id);
+        if (!h) continue;
+        const endOk = p.endDate != null && new Date(p.endDate).getTime() === new Date(h.endDate).getTime();
+        const needs = !p.isOccupied || p.status !== "SOLD" || p.currentRentalId !== h.id || p.customerName !== h.customerName || !endOk;
+        if (needs) {
+          await db.update(profiles).set({
+            isOccupied: true, status: "SOLD", currentRentalId: h.id,
+            customerName: h.customerName, endDate: h.endDate,
+          }).where(eq(profiles.id, p.id));
+          occupied++;
+        }
+      }
+    }
+
+    // (2) بروفايلات متاحة فعلياً مع بقايا تخصيص قديمة → تصفية (بدون حذف أي بيانات)
+    const stale = await db.select({
+      id: profiles.id, currentRentalId: profiles.currentRentalId,
+      customerName: profiles.customerName, endDate: profiles.endDate,
+    }).from(profiles)
+      .where(and(
+        eq(profiles.isOccupied, false),
+        eq(profiles.status, "AVAILABLE"),
+        or(isNotNull(profiles.customerName), isNotNull(profiles.endDate), isNotNull(profiles.currentRentalId)),
+      ))
+      .limit(1000);
+    for (const p of stale) {
+      await db.update(profiles).set({ currentRentalId: null, customerName: null, endDate: null }).where(eq(profiles.id, p.id));
+      cleared++;
+    }
+
+    if (occupied > 0 || cleared > 0) console.log(`[reconcile-profiles] occupied=${occupied} cleared=${cleared}`);
+    return { occupied, cleared };
+  } catch (e) {
+    console.error("[reconcile-profiles] failed:", e instanceof Error ? e.message : e);
+    return { occupied: 0, cleared: 0 };
   }
 }

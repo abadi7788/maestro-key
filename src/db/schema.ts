@@ -111,6 +111,9 @@ export const profiles = pgTable("profiles", {
   status: varchar("status", { length: 20 }).notNull().default("AVAILABLE"),
   soldAt: timestamp("sold_at"),
   soldBy: integer("sold_by").references(() => users.id),
+  /** نسخة مخزّنة على صف البروفايل نفسه: اسم المشترك وتاريخ الانتهاء أثناء الحجز */
+  customerName: varchar("customer_name", { length: 160 }),
+  endDate: timestamp("end_date"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 }, (t) => [uniqueIndex("profiles_account_no_idx").on(t.accountId, t.profileNo), index("profiles_available_idx").on(t.accountId, t.status, t.id)]);
 
