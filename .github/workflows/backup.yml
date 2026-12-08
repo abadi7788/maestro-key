@@ -35,7 +35,13 @@ jobs:
           DATABASE_BACKUP_URL: ${{ secrets.DATABASE_BACKUP_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ARCHIVE_CHAT_ID: ${{ secrets.TELEGRAM_ARCHIVE_CHAT_ID }}
-        run: node scripts/daily-backup-and-sync.mjs
+        run: |
+          node scripts/daily-backup-and-sync.mjs 2>&1 | tee /tmp/backup-output.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Backup script failed (exit $status): $(tail -c 400 /tmp/backup-output.log | tr '\n' ' ')"
+            exit "$status"
+          fi
 
       - name: Save backup snapshot to separate Private GitHub repository (if configured)
         if: ${{ env.BACKUP_GITHUB_REPO != '' && env.BACKUP_REPO_TOKEN != '' }}
