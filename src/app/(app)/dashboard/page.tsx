@@ -17,7 +17,7 @@ export default function DashboardPage() {
   const [meta, setMeta] = useState<any>(() => getCached("/api/meta"));
   const [rentals, setRentals] = useState<any[]>(() => {
     const u = getCachedMe();
-    const cached = getCached<any>(u && isAdminRole(u.role) ? "/api/rentals?view=all" : "/api/rentals?view=mine");
+    const cached = getCached<any>(u && isAdminRole(u.role) ? "/api/rentals?view=all&limit=12" : "/api/rentals?view=mine");
     return cached?.rentals || [];
   });
   const [due, setDue] = useState<any[]>(() => getCached<any>("/api/rentals?view=due")?.rentals || []);
@@ -43,7 +43,7 @@ export default function DashboardPage() {
       const [m, d, r] = await Promise.all([
         cachedApi("/api/meta", undefined, { force }).catch(() => null),
         cachedApi("/api/admin-data?view=dashboard", undefined, { force }).catch(() => null),
-        cachedApi("/api/rentals?view=all", undefined, { force }).catch(() => null),
+        cachedApi("/api/rentals?view=all&limit=12", undefined, { force }).catch(() => null),
       ]);
       if (m) setMeta(m);
       if (d) setData(d);
