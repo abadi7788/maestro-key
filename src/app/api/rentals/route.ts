@@ -16,6 +16,9 @@ export async function GET(req: Request) {
     const view = sp.get("view") || (isAdminRole(user.role) ? "all" : "mine");
     const status = sp.get("status") || "";
     const paymentStatus = sp.get("paymentStatus") || "";
+    // حد الصفوف قابل للضبط (?limit=12) — لوحة التحكم تكتفي بالأخيرة بدل تنزيل300 صف
+    const limitRaw = Number(sp.get("limit"));
+    const rowLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 300) : 300;
 
     const conds = [];
     if (view === "mine") conds.push(eq(rentals.createdBy, user.id));
@@ -47,7 +50,7 @@ export async function GET(req: Request) {
         .innerJoin(users, eq(rentals.createdBy, users.id))
         .leftJoin(accounts, eq(rentals.accountId, accounts.id))
         .where(conds.length ? and(...conds) : undefined)
-        .orderBy(desc(rentals.createdAt)).limit(300),
+        .orderBy(desc(rentals.createdAt)).limit(rowLimit),
       db.select({ id: platforms.id, name: platforms.name }).from(platforms).orderBy(platforms.id),
     ]);
 
