@@ -246,7 +246,9 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
         <div className="grid gap-3.5 lg:grid-cols-2">
           {filtered.map((a) => {
             const expDays = a.expiryDate ? daysLeft(a.expiryDate) : null;
-            const used = a.profiles?.filter((p: any) => p.isOccupied).length ?? 0;
+            const used = a.profiles?.filter((p: any) => p.isOccupied || p.status === "SOLD").length ?? 0;
+            const totalProfiles = a.totalProfiles ?? a.profiles?.length ?? a.maxProfiles ?? 0;
+            const freeSeats = a.freeProfiles ?? Math.max(totalProfiles - used, 0);
             const kind = kindOf(a);
             const title = kind === "INVITE_LINK" ? (a.inviteLink || "رابط دعوة") : kind === "LICENSE_KEY" ? "🎟️ كود ترخيص" : (a.email || "بدون إيميل");
             return (
@@ -258,7 +260,7 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                     <div className="min-w-0">
                       <span className="font-extrabold text-sm text-white truncate block">{a.platformName}</span>
                       <span className="text-[11px] font-semibold text-slate-400">
-                        {kind === "CREDENTIALS" ? (a.type === "FULL" ? "حساب كامل (عميل واحد)" : `بروفايلات: ${used}/${a.maxProfiles} مشغول`) : "تسليم مباشر"}
+                        {kind === "CREDENTIALS" ? (a.type === "FULL" ? "حساب كامل (عميل واحد)" : `بروفايلات: ${freeSeats} متاح · ${used}/${totalProfiles} مشغول`) : "تسليم مباشر"}
                       </span>
                     </div>
                   </div>

@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
-import { and, eq, inArray, isNull, ne, or } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { requireUser, audit, jsonError, verifyAdminPassword } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
@@ -271,7 +271,9 @@ export async function POST(req: Request) {
           .where(and(
             eq(profiles.id, swapProfileId),
             eq(profiles.isOccupied, false),
-            or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+            or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status)),
+            // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+            sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
           ))
           .returning();
         if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون بيع للتو", 409);
@@ -903,7 +905,13 @@ export async function POST(req: Request) {
           soldAt: now,
           soldBy: user.id,
         })
-          .where(and(eq(profiles.id, newProfile.id), eq(profiles.isOccupied, false), eq(profiles.status, "AVAILABLE")))
+          .where(and(
+            eq(profiles.id, newProfile.id),
+            eq(profiles.isOccupied, false),
+            eq(profiles.status, "AVAILABLE"),
+            // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+            sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
+          ))
           .returning();
         if (!claimedNew.length) {
           return jsonError("البروفايل المعتمد للتعويض تم حجزه للتو — أعد المحاولة واختر آخر", 409);

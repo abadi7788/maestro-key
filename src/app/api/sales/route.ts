@@ -83,8 +83,21 @@ export async function POST(req: Request) {
     const renewalMode = b.renewalMode === "MOVE" ? "MOVE" : "SAME";
     const newProfileId = Number(b.newProfileId || 0);
     const newAccountId = Number(b.newAccountId || 0);
-    // في مسار البيع الجديد: profileId يُستخدم كخيار يدوي، وnewProfileId يُعامل معاملته عند غياب اشتراك قابل للتجديد
-    const requestedProfileId = Number(b.profileId || 0) || (renewalMode === "MOVE" ? newProfileId : 0);
+    // مطابقة البروفايل المطلوب: إما profile_id مباشرة أو account_id + profile_number — لا تُهمَل أي طريقة إرسال
+    let requestedProfileId = Number(b.profileId || 0) || (renewalMode === "MOVE" ? newProfileId : 0);
+    if (!requestedProfileId) {
+      const accForNo = Number(b.accountId || 0) || Number(b.newAccountId || 0);
+      const noRaw = b.profileNumber ?? b.profileNo ?? b.profile_number;
+      const profNo = Number(noRaw);
+      if (accForNo > 0 && Number.isFinite(profNo) && profNo > 0 && String(noRaw).trim() !== "") {
+        const [resolvedProfile] = await db.select({ id: profiles.id }).from(profiles)
+          .where(and(eq(profiles.accountId, accForNo), eq(profiles.profileNo, profNo))).limit(1);
+        if (!resolvedProfile) {
+          return jsonError(`لا يوجد بروفايل رقم ${profNo} داخل الحساب #${accForNo} — تأكد من المطابقة`, 404);
+        }
+        requestedProfileId = resolvedProfile.id;
+      }
+    }
 
     if (!platformId) return jsonError("اختر المنصة أولاً");
     if (!Number.isFinite(amount) || amount <= 0) return jsonError("أدخل سعر الاشتراك يدوياً");
@@ -417,7 +430,7 @@ export async function POST(req: Request) {
       // ===== تجديد على حساب/بروفايل آخر (MOVE) =====
       if (renewable && renewalMode === "MOVE") {
         // الهدف الجديد يُحدَّد حصراً عبر newProfileId/newAccountId — لا يُستخدم profileId القديم إطلاقاً
-        const moveProfileId = newProfileId > 0 ? newProfileId : 0;
+        const moveProfileId = newProfileId > 0 ? newProfileId : requestedProfileId;
         const moveAccountId = newAccountId > 0 ? newAccountId : (moveProfileId > 0 ? 0 : preferredAccountId);
         if (!moveProfileId && !moveAccountId) {
           return jsonError("اختر الحساب أو البروفايل الجديد الذي تريد نقل الاشتراك إليه", 400);
@@ -432,7 +445,9 @@ export async function POST(req: Request) {
             .where(and(
               eq(profiles.id, moveProfileId),
               eq(profiles.isOccupied, false),
-              or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+              or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status)),
+              // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+              sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
             ))
             .returning();
           if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون محجوزاً للتو، اختر آخر", 409);
@@ -477,7 +492,7 @@ export async function POST(req: Request) {
 
           // ربط البروفايل الجديد بالاشتراك نفسه
           if (newProf) {
-            await db.update(profiles).set({ currentRentalId: renewable.id, isOccupied: true, status: "SOLD" })
+            await db.update(profiles).set({ currentRentalId: renewable.id, isOccupied: true, status: "SOLD", customerName: customer.name, endDate: newEnd })
               .where(eq(profiles.id, newProf.id));
           }
 
@@ -596,6 +611,13 @@ export async function POST(req: Request) {
             whatsappAlertSent: false, whatsappAlertSentAt: null, updatedAt: now,
           }).where(eq(rentals.id, renewable.id));
 
+          // حفظ اسم العميل وتاريخ الانتهاء على البروفايل نفسه فور تجديد SAME
+          if (prof) {
+            await db.update(profiles)
+              .set({ currentRentalId: renewable.id, isOccupied: true, status: "SOLD", customerName: customer.name, endDate: newEnd })
+              .where(eq(profiles.id, prof.id));
+          }
+
           await db.insert(payments).values({
             rentalId: renewable.id, 
             paymentMethodId: effectivePaymentMethodId, 
@@ -639,7 +661,9 @@ export async function POST(req: Request) {
         .where(and(
           eq(profiles.id, requestedProfileId),
           eq(profiles.isOccupied, false),
-          or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status))
+          or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status)),
+          // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+          sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
         ))
         .returning();
       if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون محجوزاً للتو، اختر بروفايلاً آخر من القائمة", 409);
@@ -719,17 +743,12 @@ export async function POST(req: Request) {
       }).returning();
 
       if (claimedProfile) {
-        try {
-          await db.execute(sql`
-            UPDATE profiles
-            SET current_rental_id = ${rental.id},
-                is_occupied = true,
-                status = 'SOLD'
-            WHERE id = ${claimedProfile.id}
-          `);
-        } catch {
-          await db.update(profiles).set({ currentRentalId: rental.id, isOccupied: true }).where(eq(profiles.id, claimedProfile.id));
-        }
+        // ربط موثّق: تحديث كامل للصف (حجز + اسم العميل + تاريخ الانتهاء) مع التحقق من نجاحه — لا يُبتلع الفشل بصمت
+        const linked = await db.update(profiles)
+          .set({ currentRentalId: rental.id, isOccupied: true, status: "SOLD", customerName: customer.name, endDate: neededEnd })
+          .where(eq(profiles.id, claimedProfile.id))
+          .returning();
+        if (!linked.length) throw new Error(`تعذر تحديث حالة البروفايل #${claimedProfile.id} للاشتراك — أعد المحاولة`);
       }
 
       await db.insert(payments).values({

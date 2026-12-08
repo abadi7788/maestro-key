@@ -113,6 +113,8 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     status VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE',
     sold_at TIMESTAMP,
     sold_by INTEGER REFERENCES users(id),
+    customer_name VARCHAR(160),
+    end_date TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
   `CREATE TABLE IF NOT EXISTS rentals (
@@ -272,6 +274,10 @@ const UPGRADE_STATEMENTS: string[] = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_wallet_sale BOOLEAN NOT NULL DEFAULT TRUE`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_credit_sale BOOLEAN NOT NULL DEFAULT FALSE`,
 
+  // v5: تخزين اسم العميل وتاريخ الانتهاء على البروفايل نفسه (إضافات فقط — لا حذف أي بيانات)
+  `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS customer_name VARCHAR(160)`,
+  `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS end_date TIMESTAMP`,
+
   `ALTER TABLE payments ADD COLUMN IF NOT EXISTS is_credit BOOLEAN NOT NULL DEFAULT FALSE`,
 
   `ALTER TABLE platforms ADD COLUMN IF NOT EXISTS image_url TEXT`,
@@ -381,7 +387,7 @@ const UPGRADE_STATEMENTS: string[] = [
   `UPDATE platforms SET delivery_mode = 'ON_DEMAND_EMAIL' WHERE delivery_mode = 'ON_DEMAND'`,
 ];
 
-const SCHEMA_META_VERSION = 4;
+const SCHEMA_META_VERSION = 5;
 
 const HA_QUEUE_DDL = `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
   id SERIAL PRIMARY KEY,
