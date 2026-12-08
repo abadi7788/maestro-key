@@ -36,6 +36,10 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ARCHIVE_CHAT_ID: ${{ secrets.TELEGRAM_ARCHIVE_CHAT_ID }}
         run: |
+          # يزيل أي مسافات/أسطر زايدة قد تدخل مع لصق السرّ (الرموز الخاصة غير مسموحة في URI أصلاً)
+          DATABASE_URL="$(printf '%s' "$DATABASE_URL" | tr -d '[:space:]')"
+          DATABASE_BACKUP_URL="$(printf '%s' "$DATABASE_BACKUP_URL" | tr -d '[:space:]')"
+          export DATABASE_URL DATABASE_BACKUP_URL
           node scripts/daily-backup-and-sync.mjs 2>&1 | tee /tmp/backup-output.log
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
