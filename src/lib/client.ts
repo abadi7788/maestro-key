@@ -41,11 +41,13 @@ type CacheEntry<T = any> = { data: T; ts: number };
 const memCache = new Map<string, CacheEntry>();
 const inFlight = new Map<string, Promise<any>>();
 const STORAGE_PREFIX = "mk_swr_v1:";
-const DEFAULT_STORAGE_TTL = 10 * 60 * 1000; // 10 min
+// SWR: البيانات تظهر فوراً من التخزين ثم تُحدَّث بالخلفية في كل فتحة —
+// localStorage يبقى بعد إغلاق التبويب/إعادة التشغيل (sessionStorage يموت معه)
+const DEFAULT_STORAGE_TTL = 12 * 60 * 60 * 1000; // 12h
 const ME_EVENT = "maestro-me-updated";
 
 function canUseStorage() {
-  return typeof window !== "undefined" && typeof window.sessionStorage !== "undefined";
+  return typeof window !== "undefined" && typeof window.localStorage !== "undefined";
 }
 
 export function getCached<T = any>(key: string, maxAgeMs = DEFAULT_STORAGE_TTL): T | null {
@@ -55,12 +57,12 @@ export function getCached<T = any>(key: string, maxAgeMs = DEFAULT_STORAGE_TTL):
   }
   if (!canUseStorage()) return null;
   try {
-    const raw = window.sessionStorage.getItem(STORAGE_PREFIX + key);
+    const raw = window.localStorage.getItem(STORAGE_PREFIX + key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as CacheEntry<T>;
     if (!parsed || typeof parsed.ts !== "number") return null;
     if (Date.now() - parsed.ts > maxAgeMs) {
-      window.sessionStorage.removeItem(STORAGE_PREFIX + key);
+      window.localStorage.removeItem(STORAGE_PREFIX + key);
       return null;
     }
     memCache.set(key, parsed);
@@ -76,9 +78,9 @@ export function setCached<T = any>(key: string, data: T): void {
   if (!canUseStorage()) return;
   try {
     const serialized = JSON.stringify(entry);
-    // Avoid exceeding sessionStorage quota on massive payloads
+    // Avoid exceeding localStorage quota on massive payloads
     if (serialized.length < 400_000) {
-      window.sessionStorage.setItem(STORAGE_PREFIX + key, serialized);
+      window.localStorage.setItem(STORAGE_PREFIX + key, serialized);
     }
   } catch {
     // Ignore quota errors cleanly
@@ -92,8 +94,8 @@ export function mutateCache<T = any>(keyOrPrefix: string, updater: (prev: T) => 
   }
   if (canUseStorage()) {
     try {
-      for (let i = 0; i < window.sessionStorage.length; i++) {
-        const sk = window.sessionStorage.key(i);
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const sk = window.localStorage.key(i);
         if (sk && sk.startsWith(STORAGE_PREFIX)) {
           const rawKey = sk.slice(STORAGE_PREFIX.length);
           if (rawKey === keyOrPrefix || rawKey.startsWith(keyOrPrefix)) matchedKeys.add(rawKey);
@@ -118,14 +120,14 @@ export function invalidateCache(prefix?: string): void {
   if (canUseStorage()) {
     try {
       const toRemove: string[] = [];
-      for (let i = 0; i < window.sessionStorage.length; i++) {
-        const sk = window.sessionStorage.key(i);
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const sk = window.localStorage.key(i);
         if (sk && sk.startsWith(STORAGE_PREFIX)) {
           const rawKey = sk.slice(STORAGE_PREFIX.length);
           if (rawKey === prefix || rawKey.startsWith(prefix)) toRemove.push(sk);
         }
       }
-      for (const sk of toRemove) window.sessionStorage.removeItem(sk);
+      for (const sk of toRemove) window.localStorage.removeItem(sk);
     } catch {}
   }
 }
@@ -136,11 +138,11 @@ export function clearClientCache(): void {
   if (!canUseStorage()) return;
   try {
     const toRemove: string[] = [];
-    for (let i = 0; i < window.sessionStorage.length; i++) {
-      const sk = window.sessionStorage.key(i);
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const sk = window.localStorage.key(i);
       if (sk && sk.startsWith(STORAGE_PREFIX)) toRemove.push(sk);
     }
-    for (const sk of toRemove) window.sessionStorage.removeItem(sk);
+    for (const sk of toRemove) window.localStorage.removeItem(sk);
   } catch {}
 }
 
@@ -211,7 +213,8 @@ export function subscribeMe(listener: (user: Me) => void): () => void {
 }
 
 export function getCachedMe(): Me | null {
-  return getCached<Me>("/api/auth", 15 * 60 * 1000);
+  // هوية المستخدم تُعاد من التخزين فوراً عند الرجوع (تُحدَّث بالخلفية في كل فتحة)
+  return getCached<Me>("/api/auth", 2 * 60 * 60 * 1000);
 }
 
 export async function fetchMe(force = false): Promise<Me | null> {
