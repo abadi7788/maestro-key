@@ -90,7 +90,10 @@ jobs:
 
           mkdir -p backups
           cp /tmp/maestro-backup/maestro-key-backup-latest.json.gz backups/maestro-key-backup-latest.json.gz
-          git add -f backups/maestro-key-backup-latest.json.gz
+          # نسخة مؤرخة يومية (ماكينة زمنية) + الاحتفاظ بآخر30 يوم فقط
+          cp /tmp/maestro-backup/maestro-key-backup-latest.json.gz "backups/maestro-key-backup-$(date -u +%Y-%m-%d).json.gz"
+          ls backups/maestro-key-backup-????-??-??.json.gz 2>/dev/null | sort -r | tail -n +31 | xargs -r rm -f
+          git add -f backups
           if git diff --cached --quiet; then
             echo "No changes in daily backup snapshot."
           else

@@ -772,9 +772,8 @@ export async function POST(req: Request) {
       const claimedKind = claimedAcc.deliveryKind === "INVITE_LINK" || claimedAcc.deliveryKind === "LICENSE_KEY" ? claimedAcc.deliveryKind : "CREDENTIALS";
       if (claimedAcc.type === "FULL" && claimedKind === "CREDENTIALS") await db.update(accounts).set({ status: "RENTED" }).where(eq(accounts.id, claimedAcc.id));
 
-      // Low Stock Alert
+      // Low Stock Alert — يُطلق عند النفاد الكامل فقط (صفر متاح)
       try {
-        const threshold = platform.lowStockThreshold || 3;
         const availableProfiles = await db.execute(sql`
           SELECT count(*)::int as count
           FROM profiles p
@@ -795,10 +794,10 @@ export async function POST(req: Request) {
         const profCount = Number((availableProfiles.rows[0] as any)?.count || 0);
         const fullCount = Number((availableFull.rows[0] as any)?.count || 0);
         const totalRemaining = profCount + fullCount;
-        if (totalRemaining <= threshold) {
+        if (totalRemaining <= 0) {
           await notifyAdmin({
-            title: "⚠️ تنبيه انخفاض المخزون",
-            body: `انخفض عدد الحسابات/البروفايلات المتاحة لمنصة ${platform.name} إلى ${totalRemaining} فقط (الحد الأدنى: ${threshold})`,
+            title: "🔴 نفدت الاشتراكات",
+            body: `لا يوجد أي حساب أو بروفايل متاح لمنصة ${platform.name} — نفدت بالكامل`,
             kind: "LOW_STOCK",
             href: "/accounts",
           });
