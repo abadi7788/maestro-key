@@ -352,6 +352,11 @@ export default function SaleForm() {
               {paymentType === "WALLET" ? "تم تأكيد وسحب الطلب بنجاح" : paymentType === "CREDIT" ? "تم التسليم — العملية بانتظار سداد المدير" : "تم إرسال الطلب إلى المدير"}
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm font-semibold leading-relaxed text-slate-300">{result.message}</p>
+            {result.renewalNote && (
+              <div className="mx-auto mt-3 inline-flex max-w-md items-center justify-center gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-2.5 text-sm font-black text-emerald-300">
+                {result.renewalNote}
+              </div>
+            )}
           </div>
 
           <div className="space-y-4 px-6 pb-7">
@@ -361,11 +366,23 @@ export default function SaleForm() {
                 <span className="text-sm font-extrabold text-white">{result.customer.name} • <span dir="ltr" className="font-mono">{result.customer.phone}</span></span>
               </div>
               <div className="my-2 h-px bg-white/10" />
-              <div className="flex items-center justify-between gap-3 py-1.5">
-                <span className="text-xs font-bold text-slate-400">الطلب</span>
-                <span className="text-sm font-extrabold text-white">{result.platformName} — {result.accountType === "FULL" ? "حساب كامل" : "ملف / بروفايل"} — {result.isLifetime ? "دائم ♾️" : `${result.durationDays} يوم`}</span>
+                <div className="flex items-center justify-between gap-3 py-1.5">
+                  <span className="text-xs font-bold text-slate-400">الطلب</span>
+                  <span className="text-sm font-extrabold text-white">{result.platformName} — {result.accountType === "FULL" ? "حساب كامل" : "ملف / بروفايل"} — {result.isLifetime ? "دائم ♾️" : `${result.durationDays} يوم`}</span>
+                </div>
+                {result.endDate && (
+                  <>
+                    <div className="my-2 h-px bg-white/10" />
+                    <div className="flex items-center justify-between gap-3 py-1.5">
+                      <span className="text-xs font-bold text-slate-400">ينتهي في</span>
+                      <span className="text-sm font-extrabold text-white">
+                        {fmtDate(result.endDate)}
+                        {!result.isLifetime && ` (بقي ${daysLeft(result.endDate)} يوم)`}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
-            </div>
 
             <div className="relative rounded-2xl border border-white/15 bg-gradient-to-br from-white/[.06] to-white/[.02] p-6 text-center">
               {paymentType !== "RECEIPT" ? (
