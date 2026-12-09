@@ -63,7 +63,10 @@ export default function SettingsPage() {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const profileFileRef = useRef<HTMLInputElement | null>(null);
-  const [backupBusy, setBackupBusy] = useState<"" | "json" | "csv_customers" | "csv_rentals" | "telegram" | "restore" | "syncNeon" | "checkHa">("");
+  const [backupBusy, setBackupBusy] = useState<"" | "json" | "csv_customers" | "csv_rentals" | "telegram" | "restore" | "syncNeon" | "checkHa" | "listSnapshots" | "restoreDate">("");
+  const [snapshots, setSnapshots] = useState<{ name: string; createdAt: string; size: number }[]>([]);
+  const [selectedSnapshot, setSelectedSnapshot] = useState<{ name: string; createdAt: string; size: number } | null>(null);
+  const [snapshotConfirm, setSnapshotConfirm] = useState("");
   const [backupNotice, setBackupNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [haStatus, setHaStatus] = useState<{
     mode: "primary" | "standby-failover" | "mock";
@@ -372,6 +375,60 @@ export default function SettingsPage() {
       });
     } catch (e: any) {
       setBackupNotice({ tone: "err", text: e?.message || "فشلت عملية استعادة النسخة الاحتياطية" });
+    } finally {
+      setBackupBusy("");
+    }
+  }
+
+  async function loadSnapshots() {
+    setBackupBusy("listSnapshots");
+    setBackupNotice(null);
+    try {
+      const res = await api<{ snapshots: { name: string; createdAt: string; size: number }[] }>(
+        "/api/backup?action=listSnapshots"
+      );
+      const list = res.snapshots || [];
+      setSnapshots(list);
+      if (!list.length) {
+        setBackupNotice({
+          tone: "ok",
+          text: "لا توجد نسخ مؤرخة بعد — تُنشأ أول نسخة تلقائياً خلال أقل من12 ساعة بعد أول عملية إضافة أو تعديل.",
+        });
+      }
+    } catch (e: any) {
+      setBackupNotice({ tone: "err", text: e?.message || "تعذر جلب النسخ المحفوظة" });
+    } finally {
+      setBackupBusy("");
+    }
+  }
+
+  async function restoreSelectedSnapshot() {
+    if (!selectedSnapshot || snapshotConfirm.trim() !== "استرجاع") return;
+    setBackupBusy("restoreDate");
+    setBackupNotice(null);
+    try {
+      const res = await api<{ ok: boolean; restoredTo: string; summary: { inserted: Record<string, number> } }>(
+        "/api/backup",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            action: "restoreSnapshot",
+            name: selectedSnapshot.name,
+            confirm: snapshotConfirm,
+          }),
+        }
+      );
+      setSnapshots([]);
+      setSelectedSnapshot(null);
+      setSnapshotConfirm("");
+      invalidateCache();
+      void load(true);
+      setBackupNotice({
+        tone: "ok",
+        text: `تم الاسترجاع الكامل إلى ${res.restoredTo} بنجاح — كل البيانات الآن من محتوى النسخة المختارة.`,
+      });
+    } catch (e: any) {
+      setBackupNotice({ tone: "err", text: e?.message || "فشلت عملية الاسترجاع إلى التاريخ المحفوظ" });
     } finally {
       setBackupBusy("");
     }
@@ -1634,6 +1691,91 @@ export default function SettingsPage() {
                 {backupBusy === "telegram" ? "جارٍ الإرسال إلى تيليجرام..." : "إرسال نسخة احتياطية الآن إلى تيليجرام"}
               </button>
             </div>
+          </div>
+
+          {/* 2.5 الرجوع إلى تاريخ محفوظ (نسخ Storage مؤرخة) */}
+          <div className="card space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-400">
+                  <Clock size={20} />
+                </span>
+                <div>
+                  <h3 className="font-black text-white">الرجوع إلى تاريخ محفوظ (استبدال كامل)</h3>
+                  <p className="text-xs font-semibold text-slate-400">
+                    نسخ مؤرخة تُحفظ يومياً في السحابة (آخر30 يوماً). الاسترجاع يمسح كل البيانات الحالية ويستبدلها
+                    بمحتوى النسخة المختارة بالكامل — لا رجعة بعد التنفيذ.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={backupBusy !== ""}
+                onClick={loadSnapshots}
+                className="btn-ghost border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm font-black text-rose-300 hover:bg-rose-500/20"
+              >
+                <RefreshCw size={17} className={backupBusy === "listSnapshots" ? "animate-spin" : ""} />
+                {backupBusy === "listSnapshots" ? "جارٍ جلب النسخ..." : "عرض النسخ المحفوظة"}
+              </button>
+            </div>
+
+            {snapshots.length > 0 && (
+              <div className="space-y-3">
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {snapshots.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => {
+                        setSelectedSnapshot(s);
+                        setSnapshotConfirm("");
+                      }}
+                      className={`rounded-2xl border p-3 text-right transition ${
+                        selectedSnapshot?.name === s.name
+                          ? "border-amber-400 bg-amber-500/10"
+                          : "border-white/10 bg-white/[.04] hover:border-white/25"
+                      }`}
+                    >
+                      <div dir="ltr" className="font-mono text-sm font-black text-white">
+                        {s.name.replace("backup-", "").replace(".json.gz", "")}
+                      </div>
+                      <div className="mt-1 text-xs font-bold text-slate-400">
+                        {s.size > 0 ? `${(s.size / 1024 / 1024).toFixed(2)} MB` : ""} — اضغط للاختيار
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                {selectedSnapshot && (
+                  <div className="space-y-3 rounded-2xl border border-rose-500/30 bg-rose-500/[.06] p-4">
+                    <div className="text-sm font-black text-rose-300">
+                      استبدال كامل بمحتوى نسخة{" "}
+                      <span dir="ltr" className="font-mono">
+                        {selectedSnapshot.name}
+                      </span>{" "}
+                      — سيتم مسح كل البيانات الحالية والسجلات والتنبيهات، ولن تعود بعد التنفيذ.
+                    </div>
+                    <input
+                      className="field"
+                      value={snapshotConfirm}
+                      onChange={(e) => setSnapshotConfirm(e.target.value)}
+                      placeholder='اكتب كلمة "استرجاع" للتأكيد'
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      disabled={backupBusy !== "" || snapshotConfirm.trim() !== "استرجاع"}
+                      onClick={restoreSelectedSnapshot}
+                      className="btn-gold px-5 py-2.5 text-sm font-black disabled:opacity-40"
+                    >
+                      <AlertTriangle size={17} />
+                      {backupBusy === "restoreDate" ? "جارٍ الاسترجاع الكامل..." : "تنفيذ الاسترجاع الكامل الآن"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 3. استعادة نسخة احتياطية (رفع ملف JSON) */}
