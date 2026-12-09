@@ -427,11 +427,54 @@ export async function POST(req: Request) {
         .orderBy(desc(rentals.createdAt));
       const renewable = candidates.find((r) => r.status === "ACTIVE") || candidates.find((r) => r.status === "ENDED");
 
-      // ===== تجديد على حساب/بروفايل آخر (MOVE) =====
-      if (renewable && renewalMode === "MOVE") {
-        // الهدف الجديد يُحدَّد حصراً عبر newProfileId/newAccountId — لا يُستخدم profileId القديم إطلاقاً
-        const moveProfileId = newProfileId > 0 ? newProfileId : requestedProfileId;
-        const moveAccountId = newAccountId > 0 ? newAccountId : (moveProfileId > 0 ? 0 : preferredAccountId);
+      // ===== بحث تلقائي عن بديل شاغر من المخزون (عند تعذّر التجديد على نفس الحساب بعد انتهائه) =====
+      const pickRenewalReplacement = async (): Promise<{ profileId: number; accountId: number } | null> => {
+        if (!renewable) return null;
+        const targetEnd = lifetime ? new Date("2999-12-31") : addDays(now, days);
+        if (renewable.profileId) {
+          // نوع بروفايل → بروفايل شاغر على حساب سليم بنفس المنصة (الأولوية لما يغطي المدة)
+          const rows = await db
+            .select({ id: profiles.id, accountId: profiles.accountId })
+            .from(profiles)
+            .innerJoin(accounts, eq(profiles.accountId, accounts.id))
+            .where(and(
+              eq(accounts.platformId, platformId),
+              eq(accounts.isDeleted, false),
+              ne(accounts.status, "NEEDS_PASSWORD_CHANGE"),
+              or(isNull(accounts.expiryDate), sql`${accounts.expiryDate} > ${now}`),
+              eq(profiles.status, "AVAILABLE"),
+              eq(profiles.isOccupied, false),
+              sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
+            ))
+            .orderBy(
+              sql`CASE WHEN ${accounts.expiryDate} IS NULL OR ${accounts.expiryDate} >= ${targetEnd} THEN 0 ELSE 1 END`,
+              sql`${accounts.expiryDate} ASC`
+            )
+            .limit(1);
+          return rows.length ? { profileId: rows[0].id, accountId: rows[0].accountId } : null;
+        }
+        // نوع حساب كامل → حساب FULL شاغر (نفس ترتيب البيع الجديد: يغطي المدة أولاً ثم الأقرب انتهاءً)
+        const candidates = await db
+          .select()
+          .from(accounts)
+          .where(and(
+            eq(accounts.platformId, platformId),
+            eq(accounts.type, "FULL"),
+            eq(accounts.isDeleted, false),
+            ne(accounts.status, "NEEDS_PASSWORD_CHANGE"),
+            or(isNull(accounts.expiryDate), sql`${accounts.expiryDate} > ${now}`)
+          ))
+          .orderBy(
+            sql`CASE WHEN ${accounts.expiryDate} IS NULL OR ${accounts.expiryDate} >= ${targetEnd} THEN 0 ELSE 1 END`,
+            sql`${accounts.expiryDate} ASC`
+          );
+        const free = candidates.find((a) => a.status === "AVAILABLE");
+        return free ? { profileId: 0, accountId: free.id } : null;
+      };
+
+      // ===== تنفيذ النقل إلى حساب/بروفايل آخر — يُستخدم في وضع MOVE وفي البديل التلقائي =====
+      const executeRenewalMove = async (moveProfileId: number, moveAccountId: number) => {
+        if (!renewable) return jsonError("الاشتراك غير موجود", 404);
         if (!moveProfileId && !moveAccountId) {
           return jsonError("اختر الحساب أو البروفايل الجديد الذي تريد نقل الاشتراك إليه", 400);
         }
@@ -554,6 +597,13 @@ export async function POST(req: Request) {
           }
           throw moveErr;
         }
+      };
+
+      if (renewable && renewalMode === "MOVE") {
+        // الهدف الجديد يُحدَّد حصراً عبر newProfileId/newAccountId — لا يُستخدم profileId القديم إطلاقاً
+        const moveProfileId = newProfileId > 0 ? newProfileId : requestedProfileId;
+        const moveAccountId = newAccountId > 0 ? newAccountId : (moveProfileId > 0 ? 0 : preferredAccountId);
+        return executeRenewalMove(moveProfileId, moveAccountId);
       }
 
       // ===== تجديد على نفس الحساب والبروفايل (SAME — افتراضي) =====
@@ -645,7 +695,12 @@ export async function POST(req: Request) {
       //SAME على اشتراك مرتبط بحساب: لا يُسمح بالسقوط لمسار بيع جديد (منه ينشأ اشتراك ثانٍ يمسك بروفايلاً آخر).
       //اشتراكات التسليم اليدوي (accountId فارغ) لا تمسك بروفايلاً — يُسمح لها بالمتابعة لمسار جديد.
       if (renewable && renewalMode === "SAME" && renewable.accountId) {
-        return jsonError("تعذّر تجديد الاشتراك على نفس الحساب/البروفايل — تأكد من حالة الحساب أو استخدم وضع النقل إلى حساب آخر", 409);
+        // نفس الحساب لم يعد متاحاً (انتهى وانمسك لغيره أو صار غير صالح) — بديل تلقائي من المخزون
+        const replacement = await pickRenewalReplacement();
+        if (replacement) {
+          return executeRenewalMove(replacement.profileId, replacement.accountId);
+        }
+        return jsonError("تعذّر تجديد الاشتراك: نفس الحساب غير متاح ولا يوجد بديل شاغر في المخزون لهذه المنصة", 409);
       }
     }
 
