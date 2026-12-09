@@ -76,9 +76,13 @@ jobs:
           git config user.name "Maestro Key Backup Bot"
           git config user.email "backup-bot@users.noreply.github.com"
 
+          # إزالة الملف المحلي أولاً (يمنع خطأ untracked working tree files would be overwritten)
+          rm -rf backups
+
           if git ls-remote --exit-code --heads origin backups >/dev/null 2>&1; then
+            # FETCH_HEAD بدل origin/backups: refspec الضيّق في actions/checkout لا ينشئ refs/remotes/origin/backups
             git fetch origin backups
-            git checkout -B backups origin/backups
+            git checkout -B backups FETCH_HEAD
           else
             git checkout --orphan backups
             git rm -rf . >/dev/null 2>&1 || true
