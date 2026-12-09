@@ -1,0 +1,65 @@
+name: Migrate Neon -> Supabase (one-time data move)
+
+# نقل بيانات Neon (المصدر — قراءة فقط) إلى Supabase (هدف التطبيق)
+# يُشغَّل يدوياً فقط (workflow_dispatch) — لا جدول زمني
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install lightweight runtime dependency (pg)
+        run: npm install --no-save pg@8.20.0
+
+      - name: Safety preflight — verify URLs
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_BACKUP_URL: ${{ secrets.DATABASE_BACKUP_URL }}
+        run: |
+          if [ -z "$DATABASE_BACKUP_URL" ]; then
+            echo "::error::DATABASE_BACKUP_URL secret is missing — أضف رابط Neon أولاً"
+            exit 1
+          fi
+          case "$DATABASE_BACKUP_URL" in
+            *neon.tech*) ;;
+            *) echo "::error::DATABASE_BACKUP_URL ليست رابط Neon (لا يحتوي neon.tech) — أوقفنا للحماية"; exit 1 ;;
+          esac
+          case "$DATABASE_URL" in
+            *supabase*) ;;
+            *) echo "::error::DATABASE_URL ليست رابط Supabase — أوقفنا للحماية"; exit 1 ;;
+          esac
+          echo "✅ المصدر: neon.tech | الهدف: supabase"
+
+      - name: Run Neon -> Supabase migration (--clean)
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_BACKUP_URL: ${{ secrets.DATABASE_BACKUP_URL }}
+        run: |
+          node scripts/migrate-neon-to-supabase.mjs --clean 2>&1 | tee /tmp/migrate.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Migration failed (exit $status): $(tail -c 400 /tmp/migrate.log | tr '\n' ' ')"
+            exit "$status"
+          fi
+          echo "✅ Migration completed — $(grep -E 'تم|OK|imported|rows' /tmp/migrate.log | tail -3 | tr '\n' ' ')"
+
+      - name: Upload export artifact (JSON + SQL snapshot)
+        uses: actions/upload-artifact@v4
+        with:
+          name: neon-to-supabase-export
+          path: |
+            **/*.json.gz
+            **/*.sql
+          if-no-files-found: ignore
