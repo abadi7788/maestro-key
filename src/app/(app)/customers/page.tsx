@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { ChevronDown, MessageCircle, Pencil, Plus, Search, Trash2, Users } from "lucide-react";
-import { api, cachedApi, fmtDate, getCached, invalidateCache, money, setCached, openWhatsApp } from "@/lib/client";
+import { api, cachedApi, fmtDate, getCached, invalidateCache, money, setCached, waLink } from "@/lib/client";
 import { Badge, Empty, Modal, Spinner, rentalBadge } from "@/components/ui";
 
 const CUSTOMERS_URL = "/api/admin-data?view=customers";
@@ -28,23 +28,14 @@ export default function CustomersPage() {
   function openAdd() { setEditing({}); setFName(""); setFPhone(""); setFNotes(""); setErr(""); setOk(""); }
   function openEdit(c: any) { setEditing(c); setFName(c.name); setFPhone(c.phone); setFNotes(c.notes || ""); setErr(""); setOk(""); }
 
-  // تنظيف رقم هاتف أي دولة: مسافات/شرطات/+ و00 في البداية — بدون قيود على الدولة
-  function cleanPhoneInput(val: string): string {
-    let p = val.replace(/\D/g, "");
-    if (p.startsWith("00")) p = p.slice(2);
-    return p;
-  }
-
   async function save(e: React.FormEvent) {
     e.preventDefault();
     setErr("");
     const snapshot = rows ? [...rows] : null;
     const isEdit = Boolean(editing?.id);
     const trimmedName = fName.trim();
-    const trimmedPhone = cleanPhoneInput(fPhone);
+    const trimmedPhone = fPhone.trim();
     const trimmedNotes = fNotes.trim();
-    if (!trimmedName || !trimmedPhone) { setErr("اسم العميل ورقم هاتفه مطلوبان"); return; }
-    if (trimmedPhone.length < 7 || trimmedPhone.length > 15) { setErr("رقم الهاتف غير صالح (7-15 رقماً)"); return; }
     const tempId = -Date.now();
 
     // Optimistic update
@@ -149,7 +140,7 @@ export default function CustomersPage() {
                       </div>
                     )}
                     <div className="flex flex-wrap gap-2">
-                      <button type="button" onClick={() => openWhatsApp(c.phone, `مرحباً ${c.name} 👋 معك متجر مايسترو كي.`)} className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-4 py-2.5 text-sm font-extrabold text-white"><MessageCircle size={16} /> واتساب العميل</button>
+                      <a href={waLink(c.phone, `مرحباً ${c.name} 👋 معك متجر مايسترو كي.`)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-4 py-2.5 text-sm font-extrabold text-white"><MessageCircle size={16} /> واتساب العميل</a>
                       <Link href={`/sale?phone=${encodeURIComponent(c.phone)}`} className="btn-primary px-4 py-2.5 text-sm">بيع / تجديد لهذا العميل</Link>
                     </div>
                   </div>
@@ -168,7 +159,7 @@ export default function CustomersPage() {
           </div>
           <div>
             <label className="label">رقم الواتساب</label>
-            <input className="field" dir="ltr" style={{ textAlign: "left" }} value={fPhone} onChange={(e) => setFPhone(cleanPhoneInput(e.target.value))} placeholder="أي رقم دولي — يُنظَّف تلقائياً (بدون + أو 00)" required />
+            <input className="field" dir="ltr" style={{ textAlign: "left" }} value={fPhone} onChange={(e) => setFPhone(e.target.value)} placeholder="967771234567 أو 771234567" required />
             <p className="mt-1 text-xs font-semibold text-slate-400">بالأرقام فقط مع مفتاح الدولة (967) إن وُجد — يُستخدم لرسائل الواتساب وربط التجديدات.</p>
           </div>
           <div>

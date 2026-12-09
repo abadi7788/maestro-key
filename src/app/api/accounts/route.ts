@@ -70,19 +70,13 @@ export async function GET(req: Request) {
     }
 
     return Response.json({
-      accounts: rows.map((r) => {
-        const profList = profsByAccount.get(r.id) || [];
-        return {
-          ...r,
-          hasLicenseKey: Boolean(r.hasLicenseKey),
-          profiles: profList,
-          // مقاعد محسوبة ديناميكياً من صفوف البروفايلات الفعلية (غير المشغولة فعلياً فقط)
-          totalProfiles: profList.length,
-          freeProfiles: profList.filter((p) => !p.isOccupied && p.status === "AVAILABLE").length,
-          currentRentals: relByAccount.get(r.id) || [],
-          totalRentals: totalRentalsByAcc.get(r.id) || 0,
-        };
-      }),
+      accounts: rows.map((r) => ({
+        ...r,
+        hasLicenseKey: Boolean(r.hasLicenseKey),
+        profiles: profsByAccount.get(r.id) || [],
+        currentRentals: relByAccount.get(r.id) || [],
+        totalRentals: totalRentalsByAcc.get(r.id) || 0,
+      })),
     });
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
 }

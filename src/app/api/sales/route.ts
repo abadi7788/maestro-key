@@ -357,7 +357,7 @@ export async function POST(req: Request) {
       });
     }
 
-    async function respondWithAccount(rentalId: number, acc: typeof accounts.$inferSelect, prof: typeof profiles.$inferSelect | null, endDate: Date, isRenewal: boolean) {
+    async function respondWithAccount(rentalId: number, acc: typeof accounts.$inferSelect, prof: typeof profiles.$inferSelect | null, endDate: Date, isRenewal: boolean, renewalNote?: string) {
       const accKind = acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY" ? acc.deliveryKind : "CREDENTIALS";
       const profileLabel = accKind === "INVITE_LINK" ? "🔗 رابط دعوة" : accKind === "LICENSE_KEY" ? "🎟️ كود ترخيص" : (prof ? (prof.profileName || `بروفايل ${prof.profileNo}`) : (acc.type === "FULL" ? "حساب كامل" : "بروفايل"));
       
@@ -400,6 +400,7 @@ export async function POST(req: Request) {
       triggerAutoTelegramBackupIfDue("نسخة احتياطية تلقائية كل 12 ساعة (بعد عملية بيع/تجديد)");
       return Response.json({
         ok: true, rentalId, isRenewal,
+        renewalNote: renewalNote || null,
         message: paymentType === "WALLET"
           ? "تم الخصم من المحفظة واعتماد الاشتراك فوراً بنجاح!"
           : paymentType === "CREDIT"
@@ -473,7 +474,7 @@ export async function POST(req: Request) {
       };
 
       // ===== تنفيذ النقل إلى حساب/بروفايل آخر — يُستخدم في وضع MOVE وفي البديل التلقائي =====
-      const executeRenewalMove = async (moveProfileId: number, moveAccountId: number) => {
+      const executeRenewalMove = async (moveProfileId: number, moveAccountId: number, moveKind: "MANUAL" | "AUTO" = "MANUAL") => {
         if (!renewable) return jsonError("الاشتراك غير موجود", 404);
         if (!moveProfileId && !moveAccountId) {
           return jsonError("اختر الحساب أو البروفايل الجديد الذي تريد نقل الاشتراك إليه", 400);
@@ -579,8 +580,15 @@ export async function POST(req: Request) {
             await db.update(accounts).set({ status: "RENTED", updatedAt: now }).where(eq(accounts.id, newAcc.id));
           }
           await audit(user, "RENEWAL_MOVED", "rentals", renewable.id,
-            `تجديد بنقل الاشتراك من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`);
-          return respondWithAccount(renewable.id, newAcc, newProf, newEnd, true);
+            moveKind === "AUTO"
+              ? `تجديد مع بديل تلقائي من المخزون: من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`
+              : `تجديد بنقل الاشتراك من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`);
+          return respondWithAccount(
+            renewable.id, newAcc, newProf, newEnd, true,
+            moveKind === "AUTO"
+              ? "🔄 تم التجديد على بديل من المخزون — الحساب/البروفايل السابق لم يعد متاحاً"
+              : "🔁 تم النقل إلى حساب/بروفايل جديد كما اخترت"
+          );
         } catch (moveErr) {
           // تحرير الهدف الجديد عند الفشل فقط إذا لم يُرحَّل الاشتراك إليه بعد
           // (بعد الترحيل يبقى الهدف متصلاً بالاشتراك — تحريره يُنشئ حالة معلقة أسوأ)
@@ -689,7 +697,12 @@ export async function POST(req: Request) {
           await refreshAccountStatus(acc.id);
           const renKind = acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY" ? acc.deliveryKind : "CREDENTIALS";
           if (acc.type === "FULL" && renKind === "CREDENTIALS") await db.update(accounts).set({ status: "RENTED" }).where(eq(accounts.id, acc.id));
-          return respondWithAccount(renewable.id, acc, prof, newEnd, true);
+          await audit(user, "RENEWAL_SAME", "rentals", renewable.id,
+            `تجديد على نفس ${prof ? `البروفايل #${prof.profileNo}` : "الحساب"} — بدون خصم من المخزون${renewable.status === "ACTIVE" ? " (المتبقي أُضيف فوقه)" : ""}`);
+          return respondWithAccount(
+            renewable.id, acc, prof, newEnd, true,
+            "✅ تم التجديد على نفس الحساب/البروفايل — بدون خصم من المخزون"
+          );
         }
       }
       //SAME على اشتراك مرتبط بحساب: لا يُسمح بالسقوط لمسار بيع جديد (منه ينشأ اشتراك ثانٍ يمسك بروفايلاً آخر).
@@ -698,7 +711,7 @@ export async function POST(req: Request) {
         // نفس الحساب لم يعد متاحاً (انتهى وانمسك لغيره أو صار غير صالح) — بديل تلقائي من المخزون
         const replacement = await pickRenewalReplacement();
         if (replacement) {
-          return executeRenewalMove(replacement.profileId, replacement.accountId);
+          return executeRenewalMove(replacement.profileId, replacement.accountId, "AUTO");
         }
         return jsonError("تعذّر تجديد الاشتراك: نفس الحساب غير متاح ولا يوجد بديل شاغر في المخزون لهذه المنصة", 409);
       }

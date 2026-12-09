@@ -47,9 +47,6 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     email VARCHAR(180),
     avatar_url TEXT,
     permissions TEXT,
-    allow_bank_sale BOOLEAN NOT NULL DEFAULT TRUE,
-    allow_wallet_sale BOOLEAN NOT NULL DEFAULT TRUE,
-    allow_credit_sale BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
   `CREATE TABLE IF NOT EXISTS platforms (
@@ -113,8 +110,6 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     status VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE',
     sold_at TIMESTAMP,
     sold_by INTEGER REFERENCES users(id),
-    customer_name VARCHAR(160),
-    end_date TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
   `CREATE TABLE IF NOT EXISTS rentals (
@@ -163,7 +158,6 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     receipt_image_data TEXT,
     receipt_hash VARCHAR(128),
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
-    is_credit BOOLEAN NOT NULL DEFAULT FALSE,
     reviewed_by INTEGER REFERENCES users(id),
     reviewed_at TIMESTAMP,
     rejection_reason TEXT,
@@ -270,15 +264,6 @@ const UPGRADE_STATEMENTS: string[] = [
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS permissions TEXT`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS wallet_balance NUMERIC(12, 2) DEFAULT '0.00'`,
   `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_bank_sale BOOLEAN NOT NULL DEFAULT TRUE`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_wallet_sale BOOLEAN NOT NULL DEFAULT TRUE`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS allow_credit_sale BOOLEAN NOT NULL DEFAULT FALSE`,
-
-  // v5: تخزين اسم العميل وتاريخ الانتهاء على البروفايل نفسه (إضافات فقط — لا حذف أي بيانات)
-  `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS customer_name VARCHAR(160)`,
-  `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS end_date TIMESTAMP`,
-
-  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS is_credit BOOLEAN NOT NULL DEFAULT FALSE`,
 
   `ALTER TABLE platforms ADD COLUMN IF NOT EXISTS image_url TEXT`,
   `ALTER TABLE platforms ADD COLUMN IF NOT EXISTS delivery_mode VARCHAR(20) NOT NULL DEFAULT 'INSTANT_INVENTORY'`,
@@ -387,7 +372,7 @@ const UPGRADE_STATEMENTS: string[] = [
   `UPDATE platforms SET delivery_mode = 'ON_DEMAND_EMAIL' WHERE delivery_mode = 'ON_DEMAND'`,
 ];
 
-const SCHEMA_META_VERSION = 5;
+const SCHEMA_META_VERSION = 3;
 
 const HA_QUEUE_DDL = `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
   id SERIAL PRIMARY KEY,
