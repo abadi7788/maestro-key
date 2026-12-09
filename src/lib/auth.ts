@@ -1,8 +1,10 @@
 import { cookies } from "next/headers";
+import crypto from "crypto";
+import bcrypt from "bcryptjs";
 import { db } from "@/db";
 import { users, auditLogs } from "@/db/schema";
 import { eq } from "drizzle-orm";
-import { verifySession } from "./crypto";
+import { decryptText, verifySession } from "./crypto";
 import { isAdminRole } from "./roles";
 
 export type CurrentUser = typeof users.$inferSelect;
@@ -40,4 +42,16 @@ export async function audit(user: { id?: number | null; username?: string | null
 
 export function jsonError(message: string, status = 400) {
   return Response.json({ error: message }, { status });
+}
+
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ba = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ba.length !== bb.length) return false;
+  try {
+    return crypto.timingSafeEqual(ba, bb);
+  } catch {
+    return false;
+  }
 }

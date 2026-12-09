@@ -1,6 +1,7 @@
-import { db } from "@/db";
+import { db, pool } from "@/db";
 import { customers, paymentMethods, payments, platforms, rentals, users } from "@/db/schema";
 import { desc, eq } from "drizzle-orm";
+import { gunzipSync } from "node:zlib";
 import { audit, jsonError, requireAdmin } from "@/lib/auth";
 import {
   buildFullBackupPayload,
@@ -10,6 +11,7 @@ import {
 } from "@/lib/backup";
 import { ensureSeeded } from "@/lib/seed";
 import { resolveTelegramArchiveConfig } from "@/lib/telegram";
+import { downloadSnapshotFromStorage, listSnapshotsInStorage } from "@/lib/supabase-storage";
 import { probeBothDatabases, syncPrimaryToBackupFull } from "@/lib/db-ha";
 
 export const dynamic = "force-dynamic";
@@ -45,6 +47,11 @@ export async function GET(req: Request) {
         lastTelegramBackupAt,
         telegramConfigured: Boolean(cfg.token && cfg.archiveChatId),
       });
+    }
+
+    if (action === "listSnapshots") {
+      const snapshots = await listSnapshotsInStorage();
+      return Response.json({ snapshots });
     }
 
     if (action === "ha-status") {
@@ -269,6 +276,40 @@ export async function POST(req: Request) {
         `استعادة ودمج نسخة احتياطية: +${summary.inserted.customers} عملاء، +${summary.inserted.rentals} اشتراكات، +${summary.inserted.accounts} حسابات`
       );
       return Response.json({ ok: true, summary });
+    }
+
+    if (action === "restoreSnapshot") {
+      const name = String(b.name || "");
+      const confirm = String(b.confirm || "");
+      if (confirm !== "استرجاع") {
+        return jsonError('اكتب كلمة "استرجاع" في خانة التأكيد لتنفيذ الاستبدال الكامل', 400);
+      }
+      const gzBuf = await downloadSnapshotFromStorage(name);
+      if (!gzBuf) return jsonError("تعذر العثور على النسخة المختارة", 404);
+      let payload: any;
+      try {
+        payload = JSON.parse(gunzipSync(gzBuf).toString("utf8"));
+      } catch {
+        return jsonError("ملف النسخة تالف وغير قابل للقراءة", 400);
+      }
+      if (!payload || typeof payload !== "object" || !payload.tables) {
+        return jsonError("صيغة النسخة الاحتياطية غير صالحة", 400);
+      }
+
+      // استبدال كامل: مسح كل الجداول ثم إعادة إدراج محتوى النسخة المختارة.
+      // (بدون CASCADE: يفشل صراحةً لو وُجد جدول مرتبط لم يُدرج هنا)
+      await pool.query(
+        `TRUNCATE TABLE payments, rentals, profiles, accounts, customers, platforms, payment_methods, users, settings, wallet_balances, wallet_transactions, whatsapp_logs, alerts, audit_logs, email_codes, push_subscriptions RESTART IDENTITY`
+      );
+      const summary = await restoreBackupPayload(payload);
+      await audit(
+        admin,
+        "BACKUP_RESTORED",
+        "backup",
+        null,
+        `استرجاع كامل إلى ${name}: +${summary.inserted.customers} عملاء، +${summary.inserted.rentals} اشتراكات، +${summary.inserted.payments} سندات، +${summary.inserted.walletTransactions} حركات محفظة`
+      );
+      return Response.json({ ok: true, restoredTo: name, summary });
     }
 
     if (action === "syncNeon") {

@@ -12,6 +12,11 @@ permissions:
 jobs:
   daily-backup:
     runs-on: ubuntu-latest
+    # جسر مطلوب: سياق secrets ممنوع داخل if مباشرة (يسبب رفض الملف كله عند التحقق)
+    # — نُمرّره عبر env مستوى المهمة ثم نشرط على env في شروط الخطوات
+    env:
+      BACKUP_GITHUB_REPO: ${{ secrets.BACKUP_GITHUB_REPO }}
+      BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,10 +35,20 @@ jobs:
           DATABASE_BACKUP_URL: ${{ secrets.DATABASE_BACKUP_URL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ARCHIVE_CHAT_ID: ${{ secrets.TELEGRAM_ARCHIVE_CHAT_ID }}
-        run: node scripts/daily-backup-and-sync.mjs
+        run: |
+          # يزيل أي مسافات/أسطر زايدة قد تدخل مع لصق السرّ (الرموز الخاصة غير مسموحة في URI أصلاً)
+          DATABASE_URL="$(printf '%s' "$DATABASE_URL" | tr -d '[:space:]')"
+          DATABASE_BACKUP_URL="$(printf '%s' "$DATABASE_BACKUP_URL" | tr -d '[:space:]')"
+          export DATABASE_URL DATABASE_BACKUP_URL
+          node scripts/daily-backup-and-sync.mjs 2>&1 | tee /tmp/backup-output.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Backup script failed (exit $status): $(tail -c 400 /tmp/backup-output.log | tr '\n' ' ')"
+            exit "$status"
+          fi
 
       - name: Save backup snapshot to separate Private GitHub repository (if configured)
-        if: ${{ secrets.BACKUP_GITHUB_REPO != '' && secrets.BACKUP_REPO_TOKEN != '' }}
+        if: ${{ env.BACKUP_GITHUB_REPO != '' && env.BACKUP_REPO_TOKEN != '' }}
         env:
           BACKUP_GITHUB_REPO: ${{ secrets.BACKUP_GITHUB_REPO }}
           BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
@@ -54,16 +69,20 @@ jobs:
           fi
 
       - name: Save backup snapshot to dedicated 'backups' branch (default fallback)
-        if: ${{ secrets.BACKUP_GITHUB_REPO == '' || secrets.BACKUP_REPO_TOKEN == '' }}
+        if: ${{ env.BACKUP_GITHUB_REPO == '' || env.BACKUP_REPO_TOKEN == '' }}
         run: |
           mkdir -p /tmp/maestro-backup
           cp backups/maestro-key-backup-latest.json.gz /tmp/maestro-backup/maestro-key-backup-latest.json.gz
           git config user.name "Maestro Key Backup Bot"
           git config user.email "backup-bot@users.noreply.github.com"
 
+          # إزالة الملف المحلي أولاً (يمنع خطأ untracked working tree files would be overwritten)
+          rm -rf backups
+
           if git ls-remote --exit-code --heads origin backups >/dev/null 2>&1; then
+            # FETCH_HEAD بدل origin/backups: refspec الضيّق في actions/checkout لا ينشئ refs/remotes/origin/backups
             git fetch origin backups
-            git checkout -B backups origin/backups
+            git checkout -B backups FETCH_HEAD
           else
             git checkout --orphan backups
             git rm -rf . >/dev/null 2>&1 || true
@@ -71,7 +90,10 @@ jobs:
 
           mkdir -p backups
           cp /tmp/maestro-backup/maestro-key-backup-latest.json.gz backups/maestro-key-backup-latest.json.gz
-          git add -f backups/maestro-key-backup-latest.json.gz
+          # نسخة مؤرخة يومية (ماكينة زمنية) + الاحتفاظ بآخر30 يوم فقط
+          cp /tmp/maestro-backup/maestro-key-backup-latest.json.gz "backups/maestro-key-backup-$(date -u +%Y-%m-%d).json.gz"
+          ls backups/maestro-key-backup-????-??-??.json.gz 2>/dev/null | sort -r | tail -n +31 | xargs -r rm -f
+          git add -f backups
           if git diff --cached --quiet; then
             echo "No changes in daily backup snapshot."
           else

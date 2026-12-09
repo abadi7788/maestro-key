@@ -1,8 +1,9 @@
 import { db } from "@/db";
 import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts } from "@/db/schema";
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, inArray } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { requireAdmin, audit, jsonError } from "@/lib/auth";
+import { cleanPhone, phoneVariants } from "@/lib/constants";
 import { normalizeRole, isAdminRole } from "@/lib/roles";
 import { encryptText } from "@/lib/crypto";
 import { ensureSeeded } from "@/lib/seed";
@@ -78,6 +79,10 @@ export async function POST(req: Request) {
         role,
         permissions: permissionsStr,
         walletBalance: String(initialBalance),
+        // صلاحيات طرق البيع: السند البنكي مفعّل افتراضياً، المحفظة مفعّلة، البيع الآجل مغلق حتى يفعّله المدير
+        allowBankSale: b.allowBankSale !== false,
+        allowWalletSale: b.allowWalletSale !== false,
+        allowCreditSale: b.allowCreditSale === true,
       }).returning();
 
       if (openWallet || initialBalance > 0) {
@@ -142,6 +147,10 @@ export async function POST(req: Request) {
       }
       if (b.password) patch.passwordHash = await bcrypt.hash(String(b.password), 10);
       if (b.unlock) { patch.failedAttempts = 0; patch.lockedUntil = null; }
+      // صلاحيات طرق البيع لكل موظف
+      if (b.allowBankSale !== undefined) patch.allowBankSale = !!b.allowBankSale;
+      if (b.allowWalletSale !== undefined) patch.allowWalletSale = !!b.allowWalletSale;
+      if (b.allowCreditSale !== undefined) patch.allowCreditSale = !!b.allowCreditSale;
       await db.update(users).set(patch).where(eq(users.id, id));
       await audit(admin, "USER_UPDATED", "users", id, JSON.stringify(Object.keys(patch)));
       return Response.json({ ok: true });
@@ -174,11 +183,16 @@ export async function POST(req: Request) {
     }
 
     if (action === "upsertCustomer") {
-      const name = String(b.name || "").trim(); const phone = String(b.phone || "").replace(/\s/g, "").trim();
+      const name = String(b.name || "").trim();
+      // تنظيف تلقائي لأرقام أي دولة: مسافات/شرطات/+ و00 في البداية — بدون قيود على الدولة
+      const phone = cleanPhone(String(b.phone || ""));
       if (!name || !phone) return jsonError("اسم العميل ورقم هاتفه مطلوبان");
-      if (!/^\+?\d{7,15}$/.test(phone)) return jsonError("رقم الهاتف غير صالح (أرقام فقط، 7-15 خانة)");
+      if (!/^\d{7,15}$/.test(phone)) return jsonError("رقم الهاتف غير صالح (أرقام فقط، 7-15 خانة)");
+      // البحث عن تكرار يشمل الأرقام القديمة المسجلة بصيغ +… أو 00…
       const dup = await db.select({ id: customers.id }).from(customers)
-        .where(b.id ? and(eq(customers.phone, phone), ne(customers.id, Number(b.id))) : eq(customers.phone, phone)).limit(1);
+        .where(b.id
+          ? and(inArray(customers.phone, phoneVariants(phone)), ne(customers.id, Number(b.id)))
+          : inArray(customers.phone, phoneVariants(phone))).limit(1);
       if (dup.length) return jsonError("يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
       if (b.id) {
         await db.update(customers).set({ name, phone, notes: b.notes !== undefined ? String(b.notes) : undefined }).where(eq(customers.id, Number(b.id)));

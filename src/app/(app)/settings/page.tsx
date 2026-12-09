@@ -1,6 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Building2, Camera, ImagePlus, Lock, MessageCircle, MonitorPlay, Pencil, Plus, Save, Trash2, User, Users, Wallet, KeyRound, UserCheck, DatabaseBackup, Download, Upload, FileSpreadsheet, FileJson, Send, CheckCircle2, Clock, AlertTriangle, Database, RefreshCw } from "lucide-react";
+import { Building2, Camera, CreditCard, ImagePlus, Lock, MessageCircle, MonitorPlay, Pencil, Plus, Save, Trash2, User, Users, Wallet, KeyRound, UserCheck, DatabaseBackup, Download, Upload, FileSpreadsheet, FileJson, Send, CheckCircle2, Clock, AlertTriangle, Database, RefreshCw } from "lucide-react";
 import { api, avatarFileToDataUrl, broadcastMeUpdate, cachedApi, fetchMe, fileToDataUrl, fmtDateTime, getCached, getCachedMe, invalidateCache, setCached, subscribeMe, type Me } from "@/lib/client";
 import { Badge, PlatformLogo, Spinner } from "@/components/ui";
 import { isAdminRole } from "@/lib/roles";
@@ -36,6 +36,10 @@ export default function SettingsPage() {
     canSell: true,
     canRenew: true,
     canViewPrices: true,
+    // صلاحيات طرق البيع: السند البنكي والمحفظة مفعّلان افتراضياً، والبيع الآجل مغلق
+    allowBankSale: true,
+    allowWalletSale: true,
+    allowCreditSale: false,
   });
   const [topUpForm, setTopUpForm] = useState({
     userId: "",
@@ -44,6 +48,9 @@ export default function SettingsPage() {
   });
   const [quickTopUpUser, setQuickTopUpUser] = useState<any | null>(null);
   const [quickAmount, setQuickAmount] = useState("");
+  // تعديل طرق البيع المسموحة لكل موظف
+  const [salePermUser, setSalePermUser] = useState<any | null>(null);
+  const [salePerm, setSalePerm] = useState({ allowBankSale: true, allowWalletSale: true, allowCreditSale: false });
   const [quickNote, setQuickNote] = useState("");
   const [me, setMe] = useState<Me | null>(() => getCachedMe());
   const meId = me?.id ?? null;
@@ -56,7 +63,10 @@ export default function SettingsPage() {
   const [pwBusy, setPwBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const profileFileRef = useRef<HTMLInputElement | null>(null);
-  const [backupBusy, setBackupBusy] = useState<"" | "json" | "csv_customers" | "csv_rentals" | "telegram" | "restore" | "syncNeon" | "checkHa">("");
+  const [backupBusy, setBackupBusy] = useState<"" | "json" | "csv_customers" | "csv_rentals" | "telegram" | "restore" | "syncNeon" | "checkHa" | "listSnapshots" | "restoreDate">("");
+  const [snapshots, setSnapshots] = useState<{ name: string; createdAt: string; size: number }[]>([]);
+  const [selectedSnapshot, setSelectedSnapshot] = useState<{ name: string; createdAt: string; size: number } | null>(null);
+  const [snapshotConfirm, setSnapshotConfirm] = useState("");
   const [backupNotice, setBackupNotice] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [haStatus, setHaStatus] = useState<{
     mode: "primary" | "standby-failover" | "mock";
@@ -147,6 +157,9 @@ export default function SettingsPage() {
           ...u,
           ...(body.isActive !== undefined ? { isActive: body.isActive } : {}),
           ...(body.role !== undefined ? { role: body.role } : {}),
+          ...(body.allowBankSale !== undefined ? { allowBankSale: body.allowBankSale } : {}),
+          ...(body.allowWalletSale !== undefined ? { allowWalletSale: body.allowWalletSale } : {}),
+          ...(body.allowCreditSale !== undefined ? { allowCreditSale: body.allowCreditSale } : {}),
         } : u);
       } else if (body.action === "deleteUser") {
         next.users = data.users.filter((u: any) => u.id !== body.id);
@@ -362,6 +375,60 @@ export default function SettingsPage() {
       });
     } catch (e: any) {
       setBackupNotice({ tone: "err", text: e?.message || "فشلت عملية استعادة النسخة الاحتياطية" });
+    } finally {
+      setBackupBusy("");
+    }
+  }
+
+  async function loadSnapshots() {
+    setBackupBusy("listSnapshots");
+    setBackupNotice(null);
+    try {
+      const res = await api<{ snapshots: { name: string; createdAt: string; size: number }[] }>(
+        "/api/backup?action=listSnapshots"
+      );
+      const list = res.snapshots || [];
+      setSnapshots(list);
+      if (!list.length) {
+        setBackupNotice({
+          tone: "ok",
+          text: "لا توجد نسخ مؤرخة بعد — تُنشأ أول نسخة تلقائياً خلال أقل من12 ساعة بعد أول عملية إضافة أو تعديل.",
+        });
+      }
+    } catch (e: any) {
+      setBackupNotice({ tone: "err", text: e?.message || "تعذر جلب النسخ المحفوظة" });
+    } finally {
+      setBackupBusy("");
+    }
+  }
+
+  async function restoreSelectedSnapshot() {
+    if (!selectedSnapshot || snapshotConfirm.trim() !== "استرجاع") return;
+    setBackupBusy("restoreDate");
+    setBackupNotice(null);
+    try {
+      const res = await api<{ ok: boolean; restoredTo: string; summary: { inserted: Record<string, number> } }>(
+        "/api/backup",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            action: "restoreSnapshot",
+            name: selectedSnapshot.name,
+            confirm: snapshotConfirm,
+          }),
+        }
+      );
+      setSnapshots([]);
+      setSelectedSnapshot(null);
+      setSnapshotConfirm("");
+      invalidateCache();
+      void load(true);
+      setBackupNotice({
+        tone: "ok",
+        text: `تم الاسترجاع الكامل إلى ${res.restoredTo} بنجاح — كل البيانات الآن من محتوى النسخة المختارة.`,
+      });
+    } catch (e: any) {
+      setBackupNotice({ tone: "err", text: e?.message || "فشلت عملية الاسترجاع إلى التاريخ المحفوظ" });
     } finally {
       setBackupBusy("");
     }
@@ -885,6 +952,40 @@ export default function SettingsPage() {
                           <span>تجديد الاشتراكات</span>
                         </label>
                       </div>
+
+                      {/* طرق البيع المسموحة لهذا الموظف */}
+                      <div className="mt-3 border-t border-white/10 pt-2.5">
+                        <div className="mb-2 font-black text-slate-300">طرق البيع المسموحة:</div>
+                        <div className="grid grid-cols-1 gap-2 text-slate-300 font-semibold">
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={newUser.allowBankSale}
+                              onChange={(e) => setNewUser({ ...newUser, allowBankSale: e.target.checked })}
+                              className="h-3.5 w-3.5 accent-blue-500"
+                            />
+                            <span>البيع عبر السند البنكي <span className="text-slate-500">(مفعّل افتراضياً)</span></span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={newUser.allowWalletSale}
+                              onChange={(e) => setNewUser({ ...newUser, allowWalletSale: e.target.checked })}
+                              className="h-3.5 w-3.5 accent-blue-500"
+                            />
+                            <span>البيع من المحفظة (خصم فوري)</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={newUser.allowCreditSale}
+                              onChange={(e) => setNewUser({ ...newUser, allowCreditSale: e.target.checked })}
+                              className="h-3.5 w-3.5 accent-purple-500"
+                            />
+                            <span>البيع الآجل (الدفع لاحقاً)</span>
+                          </label>
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -903,6 +1004,9 @@ export default function SettingsPage() {
                       openWallet: newUser.openWallet,
                       initialBalance: Number(newUser.initialBalance || 0),
                       permissions: { canSell: newUser.canSell, canRenew: newUser.canRenew, canViewPrices: newUser.canViewPrices },
+                      allowBankSale: newUser.allowBankSale,
+                      allowWalletSale: newUser.allowWalletSale,
+                      allowCreditSale: newUser.allowCreditSale,
                     },
                     "تم إنشاء المستخدم بنجاح"
                   );
@@ -917,6 +1021,9 @@ export default function SettingsPage() {
                       canSell: true,
                       canRenew: true,
                       canViewPrices: true,
+                      allowBankSale: true,
+                      allowWalletSale: true,
+                      allowCreditSale: false,
                     });
                   }
                 }}
@@ -1086,6 +1193,19 @@ export default function SettingsPage() {
                         <>
                           <button
                             onClick={() => {
+                              setSalePermUser(u);
+                              setSalePerm({
+                                allowBankSale: u.allowBankSale !== false,
+                                allowWalletSale: u.allowWalletSale !== false,
+                                allowCreditSale: u.allowCreditSale === true,
+                              });
+                            }}
+                            className="btn-ghost px-2.5 py-1.5 text-xs"
+                          >
+                            <CreditCard size={13} /> طرق البيع
+                          </button>
+                          <button
+                            onClick={() => {
                               const pw = prompt(`كلمة مرور جديدة لـ ${u.username}:`);
                               if (pw) manage({ action: "updateUser", id: u.id, password: pw }, "تم تغيير كلمة المرور");
                             }}
@@ -1142,6 +1262,72 @@ export default function SettingsPage() {
           </div>
 
           {/* مودال الشحن السريع للمستخدم المحدد */}
+          {/* مودال تعديل طرق البيع المسموحة للموظف */}
+          {salePermUser && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setSalePermUser(null)}>
+              <div className="w-full max-w-md rounded-3xl border border-white/10 bg-[#0c1426] p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+                <div className="mb-1 flex items-center gap-3">
+                  <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-purple-500/10 text-purple-400">
+                    <CreditCard size={22} />
+                  </span>
+                  <div>
+                    <h3 className="text-base font-black text-white">طرق البيع — {salePermUser.displayName}</h3>
+                    <p className="text-xs text-slate-400">اختر الطرق التي يرى ويستخدمها هذا الموظف في شاشة البيع.</p>
+                  </div>
+                </div>
+                <div className="mt-4 space-y-2.5">
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[.03] p-3 transition hover:bg-white/[.05]">
+                    <span className="text-xs font-bold text-slate-200">
+                      البيع عبر السند البنكي <span className="text-slate-500">(مفعّل افتراضياً)</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={salePerm.allowBankSale}
+                      onChange={(e) => setSalePerm({ ...salePerm, allowBankSale: e.target.checked })}
+                      className="h-4 w-4 accent-blue-500"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[.03] p-3 transition hover:bg-white/[.05]">
+                    <span className="text-xs font-bold text-slate-200">البيع من المحفظة (خصم فوري)</span>
+                    <input
+                      type="checkbox"
+                      checked={salePerm.allowWalletSale}
+                      onChange={(e) => setSalePerm({ ...salePerm, allowWalletSale: e.target.checked })}
+                      className="h-4 w-4 accent-amber-500"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[.03] p-3 transition hover:bg-white/[.05]">
+                    <span className="text-xs font-bold text-slate-200">البيع الآجل (الدفع لاحقاً)</span>
+                    <input
+                      type="checkbox"
+                      checked={salePerm.allowCreditSale}
+                      onChange={(e) => setSalePerm({ ...salePerm, allowCreditSale: e.target.checked })}
+                      className="h-4 w-4 accent-purple-500"
+                    />
+                  </label>
+                </div>
+                <div className="mt-5 flex gap-2">
+                  <button
+                    disabled={busy}
+                    onClick={async () => {
+                      const ok = await manage(
+                        { action: "updateUser", id: salePermUser.id, ...salePerm },
+                        "تم تحديث طرق البيع للموظف"
+                      );
+                      if (ok) setSalePermUser(null);
+                    }}
+                    className="btn-gold flex-1 py-2.5 text-xs font-black"
+                  >
+                    حفظ طرق البيع
+                  </button>
+                  <button onClick={() => setSalePermUser(null)} className="btn-ghost py-2.5 text-xs">
+                    إلغاء
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {quickTopUpUser && (
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setQuickTopUpUser(null)}>
               <div className="w-full max-w-sm rounded-3xl border border-white/10 bg-[#0c1426] p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
@@ -1505,6 +1691,91 @@ export default function SettingsPage() {
                 {backupBusy === "telegram" ? "جارٍ الإرسال إلى تيليجرام..." : "إرسال نسخة احتياطية الآن إلى تيليجرام"}
               </button>
             </div>
+          </div>
+
+          {/* 2.5 الرجوع إلى تاريخ محفوظ (نسخ Storage مؤرخة) */}
+          <div className="card space-y-4 p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-rose-500/15 text-rose-400">
+                  <Clock size={20} />
+                </span>
+                <div>
+                  <h3 className="font-black text-white">الرجوع إلى تاريخ محفوظ (استبدال كامل)</h3>
+                  <p className="text-xs font-semibold text-slate-400">
+                    نسخ مؤرخة تُحفظ يومياً في السحابة (آخر30 يوماً). الاسترجاع يمسح كل البيانات الحالية ويستبدلها
+                    بمحتوى النسخة المختارة بالكامل — لا رجعة بعد التنفيذ.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                disabled={backupBusy !== ""}
+                onClick={loadSnapshots}
+                className="btn-ghost border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm font-black text-rose-300 hover:bg-rose-500/20"
+              >
+                <RefreshCw size={17} className={backupBusy === "listSnapshots" ? "animate-spin" : ""} />
+                {backupBusy === "listSnapshots" ? "جارٍ جلب النسخ..." : "عرض النسخ المحفوظة"}
+              </button>
+            </div>
+
+            {snapshots.length > 0 && (
+              <div className="space-y-3">
+                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {snapshots.map((s) => (
+                    <button
+                      key={s.name}
+                      type="button"
+                      onClick={() => {
+                        setSelectedSnapshot(s);
+                        setSnapshotConfirm("");
+                      }}
+                      className={`rounded-2xl border p-3 text-right transition ${
+                        selectedSnapshot?.name === s.name
+                          ? "border-amber-400 bg-amber-500/10"
+                          : "border-white/10 bg-white/[.04] hover:border-white/25"
+                      }`}
+                    >
+                      <div dir="ltr" className="font-mono text-sm font-black text-white">
+                        {s.name.replace("backup-", "").replace(".json.gz", "")}
+                      </div>
+                      <div className="mt-1 text-xs font-bold text-slate-400">
+                        {s.size > 0 ? `${(s.size / 1024 / 1024).toFixed(2)} MB` : ""} — اضغط للاختيار
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                {selectedSnapshot && (
+                  <div className="space-y-3 rounded-2xl border border-rose-500/30 bg-rose-500/[.06] p-4">
+                    <div className="text-sm font-black text-rose-300">
+                      استبدال كامل بمحتوى نسخة{" "}
+                      <span dir="ltr" className="font-mono">
+                        {selectedSnapshot.name}
+                      </span>{" "}
+                      — سيتم مسح كل البيانات الحالية والسجلات والتنبيهات، ولن تعود بعد التنفيذ.
+                    </div>
+                    <input
+                      className="field"
+                      value={snapshotConfirm}
+                      onChange={(e) => setSnapshotConfirm(e.target.value)}
+                      placeholder='اكتب كلمة "استرجاع" للتأكيد'
+                      autoComplete="off"
+                    />
+                    <button
+                      type="button"
+                      disabled={backupBusy !== "" || snapshotConfirm.trim() !== "استرجاع"}
+                      onClick={restoreSelectedSnapshot}
+                      className="btn-gold px-5 py-2.5 text-sm font-black disabled:opacity-40"
+                    >
+                      <AlertTriangle size={17} />
+                      {backupBusy === "restoreDate" ? "جارٍ الاسترجاع الكامل..." : "تنفيذ الاسترجاع الكامل الآن"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 3. استعادة نسخة احتياطية (رفع ملف JSON) */}

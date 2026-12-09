@@ -1,11 +1,10 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
-import { formatDate, renderTemplate, cleanPhone } from "@/lib/constants";
-import bcrypt from "bcryptjs";
+import { formatDate, renderTemplate, cleanPhone, phoneVariants } from "@/lib/constants";
 import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
 import { normalizeDeliveryMode, lifetimeEndDate } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
@@ -107,8 +106,9 @@ export async function POST(req: Request) {
 
       // المدة تبدأ من لحظة تأكيد المدير (لا من لحظة سحب السند من الموظف)
       // بيع مباشر / مدى الحياة: تكتمل دورته بمجرد التأكيد دون عدادات انتهاء
+      // البيع الآجل: سُلِّم فوراً والمدة جارية أصلاً — التأكيد قيد مالي فقط بلا إعادة تعيين التواريخ
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, pay.rentalId)).limit(1);
-      if (rental) {
+      if (rental && !pay.isCredit) {
         let isOneTime = rental.isLifetime;
         if (rental.accountId) {
           const [acc] = await db.select().from(accounts).where(eq(accounts.id, rental.accountId)).limit(1);
@@ -134,8 +134,10 @@ export async function POST(req: Request) {
 
       if (rental) {
         await notifyAdmin({
-          title: "تم تأكيد الطلب",
-          body: `وافق المدير على الطلب رقم ${pay.transactionRef}. يمكنك الآن عرض بيانات الحساب وإرسالها للعميل.`,
+          title: pay.isCredit ? "تم اعتماد سداد البيع الآجل" : "تم تأكيد الطلب",
+          body: pay.isCredit
+            ? `تم تأكيد سداد البيع الآجل ${pay.transactionRef} — أُقيِّد المبلغ في الحسابات النهائية.`
+            : `وافق المدير على الطلب رقم ${pay.transactionRef}. يمكنك الآن عرض بيانات الحساب وإرسالها للعميل.`,
           kind: "CONFIRMED",
           href: "/my-sales",
           forUserId: rental.createdBy,
@@ -146,7 +148,9 @@ export async function POST(req: Request) {
         "PAYMENT_CONFIRMED",
         "payments",
         pay.id,
-        `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${archiveRes.archived ? " (تمت الأرشفة في تيليجرام وحذف النسخة المؤقتة)" : ""}`
+        pay.isCredit
+          ? `تأكيد سداد بيع آجل ${pay.transactionRef} — تحوّل إلى مدفوعة ومؤكدة وقُيِّد في الحسابات النهائية`
+          : `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${archiveRes.archived ? " (تمت الأرشفة في تيليجرام وحذف النسخة المؤقتة)" : ""}`
       );
       return Response.json({ ok: true, receiptArchived: archiveRes.archived });
     }
@@ -173,7 +177,8 @@ export async function POST(req: Request) {
           await db.update(rentals).set({ endDate: pay.previousEndDate, status: prevStatus === "ENDED" ? "ENDED" : "ACTIVE", updatedAt: now }).where(eq(rentals.id, rental.id));
         } else {
           await db.update(rentals).set({ status: "REJECTED", updatedAt: now }).where(eq(rentals.id, rental.id));
-          if (rental.profileId) await db.update(profiles).set({ isOccupied: false, currentRentalId: null }).where(eq(profiles.id, rental.profileId));
+          // تحرير البروفايل بالكامل (يشمل status/soldAt/soldBy حتى لا يبقى حبيساً في SOLD)
+          if (rental.profileId) await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null }).where(eq(profiles.id, rental.profileId));
         }
         if (rental.accountId) {
           // روابط الدعوة والأكواد: إرجاع مرة الاستخدام المستهلكة
@@ -225,6 +230,12 @@ export async function POST(req: Request) {
       if (customerName || customerPhone) {
         const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
         if (cust) {
+          // منع اصطدام الرقم المحدَّث (نظيف) بعميل آخر مسجَّل بصيغة قديمة (+…/00…)
+          if (customerPhone && customerPhone !== cust.phone) {
+            const dup = await db.select({ id: customers.id }).from(customers)
+              .where(and(inArray(customers.phone, phoneVariants(customerPhone)), ne(customers.id, cust.id))).limit(1);
+            if (dup.length) return jsonError("يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
+          }
           await db.update(customers).set({
             name: customerName || cust.name,
             phone: customerPhone || cust.phone,
@@ -248,9 +259,81 @@ export async function POST(req: Request) {
       if (b.customerEmail !== undefined) updateData.customerEmail = customerEmail || null;
       if (b.customerExtra !== undefined) updateData.customerExtra = customerExtra || null;
 
+      // ---------- تغيير الحساب/البروفايل (اختياري) — تحرير القديم وحجز الجديد بلا أي خصم ----------
+      const swapProfileId = Number(b.newProfileId || 0);
+      const swapAccountId = Number(b.newAccountId || 0);
+      let swapNote = "";
+      let oldAccountIdToRefresh: number | null = null;
+      if (swapProfileId > 0 && swapProfileId !== rental.profileId) {
+        // حجز محمي: البروفايل يجب أن يكون متاحاً وغير محجوزاً
+        const claimed = await db.update(profiles)
+          .set({ status: "SOLD", soldAt: now, soldBy: user.id, isOccupied: true, currentRentalId: null })
+          .where(and(
+            eq(profiles.id, swapProfileId),
+            eq(profiles.isOccupied, false),
+            or(eq(profiles.status, "AVAILABLE"), isNull(profiles.status)),
+            // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+            sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
+          ))
+          .returning();
+        if (!claimed.length) return jsonError("البروفايل المحدد غير متاح — قد يكون بيع للتو", 409);
+        const [newAcc] = await db.select().from(accounts).where(eq(accounts.id, claimed[0].accountId)).limit(1);
+        if (!newAcc || newAcc.isDeleted || newAcc.platformId !== platformId) {
+          await db.update(profiles)
+            .set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+            .where(eq(profiles.id, swapProfileId));
+          return jsonError("حساب البروفايل المحدد غير صالح لهذه المنصة", 409);
+        }
+        // تحرير البروفايل القديم (إن وُجد ومختلف)
+        if (rental.profileId && rental.profileId !== swapProfileId) {
+          await db.update(profiles)
+            .set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null })
+            .where(eq(profiles.id, rental.profileId));
+        }
+        // ربط البروفايل الجديد بالاشتراك نفسه (بدون اشتراك/دفع جديد)
+        await db.update(profiles)
+          .set({ currentRentalId: rental.id, isOccupied: true, status: "SOLD" })
+          .where(eq(profiles.id, swapProfileId));
+        updateData.profileId = swapProfileId;
+        updateData.accountId = newAcc.id;
+        updateData.passwordUsedEncrypted = newAcc.passwordEncrypted;
+        if (rental.accountId && rental.accountId !== newAcc.id) oldAccountIdToRefresh = rental.accountId;
+        swapNote = ` — تم تغيير الملف إلى بروفايل #${claimed[0].profileNo} (إيميل ${newAcc.email || "غير محدد"}) بلا خصم جديد`;
+      } else if (swapAccountId > 0 && swapAccountId !== rental.accountId && !rental.profileId) {
+        // حساب كامل (FULL): حجز محمي للحساب الجديد + تحرير القديم
+        const claimedAcc = await db.update(accounts)
+          .set({ status: "RENTED", updatedAt: now })
+          .where(and(eq(accounts.id, swapAccountId), eq(accounts.status, "AVAILABLE"), eq(accounts.isDeleted, false)))
+          .returning();
+        if (!claimedAcc.length) return jsonError("الحساب المحدد غير متاح — قد يكون بيع للتو", 409);
+        if (claimedAcc[0].platformId !== platformId) {
+          await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, swapAccountId));
+          return jsonError("الحساب المحدد لا يخص هذه المنصة", 409);
+        }
+        // تحرير الحساب القديم إن لم يعد عليه أي اشتراك آخر (التحقق يستثني هذا الاشتراك نفسه)
+        if (rental.accountId && rental.accountId !== swapAccountId) {
+          const others = await db.select({ id: rentals.id }).from(rentals)
+            .where(and(
+              eq(rentals.accountId, rental.accountId),
+              ne(rentals.id, rental.id),
+              or(eq(rentals.status, "ACTIVE"), eq(rentals.status, "COMPLETED"))
+            ))
+            .limit(1);
+          if (!others.length) {
+            await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+          }
+          oldAccountIdToRefresh = rental.accountId;
+        }
+        updateData.accountId = swapAccountId;
+        updateData.passwordUsedEncrypted = claimedAcc[0].passwordEncrypted;
+        swapNote = ` — تم تغيير الحساب إلى ${claimedAcc[0].email || `#${swapAccountId}`} بلا خصم جديد`;
+      }
+
       await db.update(rentals).set(updateData).where(eq(rentals.id, rental.id));
-      await audit(user, "RENTAL_EDITED", "rentals", rental.id, `تعديل بيانات الاشتراك #${rental.id} للعميل: ${customerName || rental.customerId}`);
-      return Response.json({ ok: true, message: "تم حفظ التعديلات على الاشتراك بنجاح" });
+      // تحديث حالة الحساب القديم بعد تطبيق التعديل (حتى لا يظل محتكراً بهذا الاشتراك)
+      if (oldAccountIdToRefresh) await refreshAccountStatus(oldAccountIdToRefresh).catch(() => {});
+      await audit(user, "RENTAL_EDITED", "rentals", rental.id, `تعديل بيانات الاشتراك #${rental.id} للعميل: ${customerName || rental.customerId}${swapNote}`);
+      return Response.json({ ok: true, message: swapNote ? `تم حفظ التعديلات${swapNote}` : "تم حفظ التعديلات على الاشتراك بنجاح" });
     }
 
     // ---------- Rollback rental (admin only) ----------
@@ -319,19 +402,10 @@ export async function POST(req: Request) {
       return Response.json({ ok: true, message: "تم استرجاع الاشتراك وتحرير الحساب/البروفايل في المخزون وتسوية السجل المالي بنجاح" });
     }
 
-    // ---------- Hard delete rental (admin only with password check) ----------
+    // ---------- Hard delete rental (admin only) ----------
     if (action === "hardDeleteRental") {
       if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
       const rentalId = Number(b.rentalId);
-      const adminPassword = String(b.adminPassword || "");
-      if (!adminPassword) return jsonError("يرجى إدخال كلمة مرور المدير لتأكيد الحذف النهائي");
-
-      // التحقق من كلمة مرور المدير
-      const validPw = await bcrypt.compare(adminPassword, user.passwordHash);
-      if (!validPw) {
-        await audit(user, "HARD_DELETE_REJECTED", "rentals", rentalId, "محاولة حذف اشتراك بكلمة مرور مدير خاطئة");
-        return jsonError("كلمة مرور المدير غير صحيحة — تم رفض الحذف النهائي", 403);
-      }
 
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("الاشتراك غير موجود", 404);
@@ -370,7 +444,7 @@ export async function POST(req: Request) {
       await db.delete(whatsappLogs).where(eq(whatsappLogs.rentalId, rentalId));
       await db.delete(rentals).where(eq(rentals.id, rentalId));
 
-      await audit(user, "RENTAL_HARD_DELETED", "rentals", rentalId, `تم حذف الاشتراك #${rentalId} نهائياً بعد التحقق من كلمة مرور المدير`);
+      await audit(user, "RENTAL_HARD_DELETED", "rentals", rentalId, `تم حذف الاشتراك #${rentalId} نهائياً من قاعدة البيانات`);
       return Response.json({ ok: true, message: "تم حذف الاشتراك وسجلاته نهائياً من قاعدة البيانات" });
     }
 
@@ -532,6 +606,7 @@ export async function POST(req: Request) {
       const accountId = Number(b.accountId);
       const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
       if (hasRentals.length) return jsonError("لا يمكن الحذف النهائي لحساب له سجل إيجارات — يبقى في المحذوفات حفاظاً على السجل المالي", 409);
+      await db.delete(profiles).where(eq(profiles.accountId, accountId));
       await db.delete(accounts).where(eq(accounts.id, accountId));
       await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات");
       return Response.json({ ok: true });
@@ -754,7 +829,8 @@ export async function POST(req: Request) {
       let newProfile: any = null;
 
       if (isProfile) {
-        // البحث عن بروفايل متاح لنفس المنصة
+        // البحث عن بروفايل متاح لنفس المنصة — حسابات البروفايلات قد تكون مشغولة جزئياً
+        // (status قد تكون RENTED مع بروفايلات فارغة) فلا يُشترط حساب AVAILABLE
         const availProfiles = await db
           .select({
             profile: profiles,
@@ -766,7 +842,7 @@ export async function POST(req: Request) {
             and(
               eq(accounts.platformId, plat.id),
               eq(accounts.isDeleted, false),
-              eq(accounts.status, "AVAILABLE"),
+              ne(accounts.status, "NEEDS_PASSWORD_CHANGE"),
               eq(profiles.status, "AVAILABLE"),
               eq(profiles.isOccupied, false)
             )
@@ -780,7 +856,7 @@ export async function POST(req: Request) {
         newProfile = availProfiles[0].profile;
         newAccount = availProfiles[0].account;
 
-        // إخلاء البروفايل القديم
+        // إخلاء البروفايل القديم أولاً (حجز مشروط — لا يُحرَّر أكثر من مرة)
         if (rental.profileId) {
           await db.update(profiles).set({
             isOccupied: false,
@@ -791,14 +867,25 @@ export async function POST(req: Request) {
           }).where(eq(profiles.id, rental.profileId));
         }
 
-        // تخصيص البروفايل الجديد للطلب
-        await db.update(profiles).set({
+        // تخصيص البروفايل الجديد للطلب — حجز مشروط بحالة فراغه فعلياً (يمنع الازدواج عند تنفيذ متزامن)
+        const claimedNew = await db.update(profiles).set({
           isOccupied: true,
           currentRentalId: rental.id,
           status: "SOLD",
           soldAt: now,
           soldBy: user.id,
-        }).where(eq(profiles.id, newProfile.id));
+        })
+          .where(and(
+            eq(profiles.id, newProfile.id),
+            eq(profiles.isOccupied, false),
+            eq(profiles.status, "AVAILABLE"),
+            // حماية من الازدواج: لا يُحجز بروفايل مرتبط باشتراك نشط/منتهٍ/مكتمل أبداً
+            sql`NOT EXISTS (SELECT 1 FROM rentals r WHERE r.profile_id = ${profiles.id} AND r.status IN ('ACTIVE','ENDED','COMPLETED'))`
+          ))
+          .returning();
+        if (!claimedNew.length) {
+          return jsonError("البروفايل المعتمد للتعويض تم حجزه للتو — أعد المحاولة واختر آخر", 409);
+        }
 
         // تحديث بيانات الاشتراك
         await db.update(rentals).set({
@@ -833,13 +920,22 @@ export async function POST(req: Request) {
 
         newAccount = availAccounts[0];
 
-        // تحرير الحساب القديم
-        if (rental.accountId) {
-          await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+        // تخصيص الحساب الجديد أولاً — حجز مشروط بحالة توفره فعلياً (يمنع الازدواج عند تنفيذ متزامن)
+        const claimedNewAcc = await db.update(accounts).set({ status: "RENTED", updatedAt: now })
+          .where(and(eq(accounts.id, newAccount.id), eq(accounts.status, "AVAILABLE")))
+          .returning();
+        if (!claimedNewAcc.length) {
+          return jsonError("الحساب المعتمد للتعويض تم حجزه للتو — أعد المحاولة", 409);
         }
 
-        // تخصيص الحساب الجديد
-        await db.update(accounts).set({ status: "RENTED", updatedAt: now }).where(eq(accounts.id, newAccount.id));
+        // تحرير الحساب القديم بعد نجاح حجز الجديد — ما لم يكن مستخدماً باشتراك نشط آخر
+        if (rental.accountId && rental.accountId !== newAccount.id) {
+          const stillUsed = await db.select({ id: rentals.id }).from(rentals)
+            .where(and(eq(rentals.accountId, rental.accountId), eq(rentals.status, "ACTIVE"), ne(rentals.id, rental.id))).limit(1);
+          if (!stillUsed.length) {
+            await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, rental.accountId));
+          }
+        }
 
         await db.update(rentals).set({
           accountId: newAccount.id,

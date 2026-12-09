@@ -31,6 +31,9 @@ export type Me = {
   role: "ADMIN" | "EMPLOYEE" | string;
   permissions?: string | null;
   walletBalance?: number;
+  allowBankSale?: boolean;
+  allowWalletSale?: boolean;
+  allowCreditSale?: boolean;
 };
 
 /* ---------------- Client SWR Cache + Request Deduplication ---------------- */
@@ -266,11 +269,31 @@ export function fmtDateTime(v: string | null | undefined) {
 }
 export function daysLeft(end: string) { return Math.ceil((new Date(end).getTime() - Date.now()) / 86400000); }
 export function money(n: number) { return (n || 0).toLocaleString("ar-YE") + " ر.ي"; }
-export function waLink(phone: string, message: string) {
-  let p = (phone || "").replace(/\D/g, "");
+/**
+ * تنظيف رقم الهاتف لواتساب — دولي بالكامل بدون دولة افتراضية:
+ * يزيل المسافات والشرطات وعلامة (+) والأصفار الدولية (00) من البداية فقط.
+ */
+export function cleanPhoneForWhatsApp(phone: string): string {
+  let p = String(phone || "").replace(/\D/g, "");
   if (p.startsWith("00")) p = p.slice(2);
-  if (p.length === 9 && p.startsWith("7")) p = "967" + p;
-  return `https://wa.me/${p}?text=${encodeURIComponent(message)}`;
+  return p;
+}
+
+/**
+ * رابط واتساب المباشر — يفتح التطبيق مباشرة دون صفحة وسيطة:
+ * whatsapp://send?phone=<رقم منظف>&text=<نص مشفر>
+ * يُستخدم مع window.location.href في الأزرار.
+ */
+export function waLink(phone: string, message: string) {
+  const p = cleanPhoneForWhatsApp(phone);
+  return `whatsapp://send?phone=${p}&text=${encodeURIComponent(message || "")}`;
+}
+
+/** فتح واتساب مباشرة في التطبيق (للأزرار — يتجنب target=_blank). */
+export function openWhatsApp(phone: string, message: string): void {
+  if (typeof window !== "undefined") {
+    window.location.href = waLink(phone, message);
+  }
 }
 
 /** Compress an image file to a JPEG data URL (max 1100px) to keep receipts light. */
