@@ -1,4 +1,5 @@
 import { after } from "next/server";
+import { gzipSync } from "node:zlib";
 import { db, pool } from "@/db";
 import {
   accounts,
@@ -16,6 +17,7 @@ import {
 } from "@/db/schema";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { resolveTelegramArchiveConfig, sendDocumentToTelegramArchive } from "./telegram";
+import { isSupabaseStorageConfigured, pruneSnapshotsInStorage, uploadSnapshotToStorage } from "./supabase-storage";
 
 const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
 const LAST_BACKUP_SETTING_KEY = "last_telegram_backup_at";
@@ -236,9 +238,6 @@ export function triggerAutoTelegramBackupIfDue(reason = "نسخة احتياطي
     if (globalForBackup.__mkBackupInFlight) return;
     globalForBackup.__mkBackupInFlight = true;
     try {
-      const cfg = await resolveTelegramArchiveConfig();
-      if (!cfg.token || !cfg.archiveChatId) return;
-
       const lastIso = await getLastTelegramBackupAt();
       const lastTs = lastIso ? new Date(lastIso).getTime() : 0;
       if (lastTs && Date.now() - lastTs < TWELVE_HOURS_MS) {
@@ -246,13 +245,31 @@ export function triggerAutoTelegramBackupIfDue(reason = "نسخة احتياطي
         return;
       }
 
-      // قفل زمني مؤقت لمنع التكرار قبل اكتمال الإرسال
+      // قفل زمني مؤقت لمنع التكرار قبل اكتمال العمل
       globalForBackup.__mkLastTelegramBackupAt = Date.now();
-      const res = await sendBackupDocumentToTelegram({ reason });
-      if (!res.ok) {
-        // السماح بإعادة المحاولة في العملية التالية إذا فشل الإرسال
-        globalForBackup.__mkLastTelegramBackupAt = lastTs || undefined;
-        console.warn("[auto-telegram-backup] failed:", res.error);
+
+      // 1) نسخة مؤرخة يومية إلى Supabase Storage (تُحفظ حتى لو تيليجرام غير مفعّل)
+      try {
+        if (isSupabaseStorageConfigured()) {
+          const payload = await buildFullBackupPayload();
+          const dateStr = getTodayFileDate();
+          const gz = gzipSync(Buffer.from(JSON.stringify(payload), "utf8"));
+          const uploaded = await uploadSnapshotToStorage(dateStr, gz);
+          if (uploaded) await pruneSnapshotsInStorage(30);
+        }
+      } catch (snapErr) {
+        console.warn("[auto-snapshot] failed:", snapErr instanceof Error ? snapErr.message : snapErr);
+      }
+
+      // 2) النسخة إلى تيليجرام (لو الإعدادات مضبوطة)
+      const cfg = await resolveTelegramArchiveConfig();
+      if (cfg.token && cfg.archiveChatId) {
+        const res = await sendBackupDocumentToTelegram({ reason });
+        if (!res.ok) {
+          // السماح بإعادة المحاولة في العملية التالية إذا فشل الإرسال
+          globalForBackup.__mkLastTelegramBackupAt = lastTs || undefined;
+          console.warn("[auto-telegram-backup] failed:", res.error);
+        }
       }
     } catch (e) {
       console.warn("[auto-telegram-backup] error:", e instanceof Error ? e.message : e);
@@ -305,6 +322,9 @@ export async function restoreBackupPayload(raw: any): Promise<{
     profiles: 0,
     rentals: 0,
     payments: 0,
+    walletBalances: 0,
+    walletTransactions: 0,
+    whatsappLogs: 0,
   };
   const skipped: Record<string, number> = { ...inserted };
 
@@ -707,6 +727,69 @@ export async function restoreBackupPayload(raw: any): Promise<{
     }
   }
 
+  // 10. Wallet Balances (upsert by user)
+  for (const row of t.wallet_balances || t.walletBalances || []) {
+    const uid = userIdMap.get(Number(row.userId ?? row.user_id));
+    if (!uid) {
+      skipped.walletBalances++;
+      continue;
+    }
+    const balance = Number(row.balance ?? 0);
+    await db
+      .insert(walletBalances)
+      .values({ userId: uid, balance, updatedAt: toDateOrNow(pick(row, "updatedAt", "updated_at")) })
+      .onConflictDoUpdate({
+        target: walletBalances.userId,
+        set: { balance, updatedAt: new Date() },
+      });
+    inserted.walletBalances++;
+  }
+
+  // 11. Wallet Transactions
+  for (const row of t.wallet_transactions || t.walletTransactions || []) {
+    const uid = userIdMap.get(Number(pick(row, "userId", "user_id")));
+    if (!uid) {
+      skipped.walletTransactions++;
+      continue;
+    }
+    const oldRid = pick(row, "rentalId", "rental_id");
+    const oldCb = pick(row, "createdBy", "created_by");
+    await db.insert(walletTransactions).values({
+      userId: uid,
+      type: String(row.type || "TOPUP"),
+      amount: Number(row.amount ?? 0),
+      balanceBefore: Number(pick(row, "balanceBefore", "balance_before") ?? 0),
+      balanceAfter: Number(pick(row, "balanceAfter", "balance_after") ?? 0),
+      rentalId: oldRid ? rentalIdMap.get(Number(oldRid)) ?? null : null,
+      note: row.note || null,
+      createdBy: oldCb ? userIdMap.get(Number(oldCb)) ?? null : null,
+      createdAt: toDateOrNow(pick(row, "createdAt", "created_at")),
+    });
+    inserted.walletTransactions++;
+  }
+
+  // 12. WhatsApp Logs
+  for (const row of t.whatsapp_logs || t.whatsappLogs || []) {
+    const oldRid = pick(row, "rentalId", "rental_id");
+    const oldCid = pick(row, "customerId", "customer_id");
+    const rid = oldRid ? rentalIdMap.get(Number(oldRid)) ?? null : null;
+    const cid = oldCid ? custIdMap.get(Number(oldCid)) ?? null : null;
+    if ((oldRid && !rid) || (oldCid && !cid)) {
+      skipped.whatsappLogs++;
+      continue;
+    }
+    await db.insert(whatsappLogs).values({
+      rentalId: rid,
+      customerId: cid,
+      phone: String(row.phone || ""),
+      message: String(row.message || ""),
+      kind: String(row.kind || "EXPIRY_WARNING"),
+      status: String(row.status || "QUEUED"),
+      createdAt: toDateOrNow(pick(row, "createdAt", "created_at")),
+    });
+    inserted.whatsappLogs++;
+  }
+
   // Sync PostgreSQL serial sequences cleanly
   try {
     const tablesToReset = [
@@ -719,6 +802,8 @@ export async function restoreBackupPayload(raw: any): Promise<{
       "rentals",
       "payments",
       "settings",
+      "wallet_transactions",
+      "whatsapp_logs",
     ];
     for (const tbl of tablesToReset) {
       await pool.query(
