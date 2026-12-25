@@ -443,14 +443,22 @@ export default function SettingsPage() {
         counts: Record<string, number>;
         durationMs: number;
         ha?: any;
+        verification?: { matched: boolean; tables: { table: string; primaryRows: number; backupRows: number; matched: boolean }[] };
       }>("/api/backup", {
         method: "POST",
         body: JSON.stringify({ action: "syncNeon" }),
       });
       if (res.ha) setHaStatus(res.ha);
+      const mismatchedTables = res.verification?.tables.filter((t) => !t.matched).map((t) => t.table) || [];
       setBackupNotice({
         tone: "ok",
-        text: `تمت مزامنة القاعدة الاحتياطية (Neon) بالكامل بنجاح خلال ${(res.durationMs / 1000).toFixed(2)} ثانية — العملاء: ${res.counts?.customers ?? 0}، الاشتراكات: ${res.counts?.rentals ?? 0}، الحسابات: ${res.counts?.accounts ?? 0}.`,
+        text:
+          `تمت مزامنة القاعدة الاحتياطية (Neon) بالكامل بنجاح خلال ${(res.durationMs / 1000).toFixed(2)} ثانية — العملاء: ${res.counts?.customers ?? 0}، الاشتراكات: ${res.counts?.rentals ?? 0}، الحسابات: ${res.counts?.accounts ?? 0}.` +
+          (res.verification?.matched
+            ? " ✅ تحقق تطابق المحتوى صف-بصف: ناجح."
+            : res.verification
+            ? ` ⚠️ جداول غير متطابقة: ${mismatchedTables.join("، ") || "غير محددة"}`
+            : ""),
       });
     } catch (e: any) {
       setBackupNotice({ tone: "err", text: e?.message || "فشلت مزامنة القاعدة الاحتياطية (Neon)" });
