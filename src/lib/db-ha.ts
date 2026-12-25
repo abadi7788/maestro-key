@@ -1,4 +1,6 @@
 import { after } from "next/server";
+import { randomUUID } from "node:crypto";
+import { types as pgTypes } from "pg";
 import type { Pool, PoolClient, QueryResult } from "pg";
 
 export const PRIMARY_TIMEOUT_MS = 3000;
@@ -24,16 +26,26 @@ export type BothDatabasesHealth = {
   primary: DbEndpointHealth;
   backup: DbEndpointHealth & { pendingFailoverWrites: number; pendingDualWrites: number };
   checkedAt: string;
+  parity?: ParitySummary;
 };
 
 const globalForHa = globalThis as typeof globalThis & {
   __maestroFailoverUntil?: number;
-  __maestroPendingToBackup?: CapturedWrite[][];
   __maestroBackupNeedsFullSync?: boolean;
   __maestroRecoveryProbeRunning?: boolean;
-  __maestroReconcilingPromise?: Promise<number> | null;
-  __maestroFullSyncPromise?: Promise<{ counts: Record<string, number>; durationMs: number }> | null;
+  __maestroReconcilingPromise?: Promise<{ synced: number; remaining: number }> | null;
+  __maestroFullSyncPromise?: Promise<{
+    counts: Record<string, number>;
+    durationMs: number;
+    verification?: ParitySummary | null;
+  }> | null;
   __maestroHaQueueCleaned?: WeakSet<object>;
+  __maestroHaDualQueueEnsured?: WeakSet<object>;
+  __maestroHaDrainPromise?: Promise<DrainResult> | null;
+  __maestroHaLastBackupFailureAt?: number;
+  __maestroHaLastReconcileFailureAt?: number;
+  __maestroHaLastFullSyncFailureAt?: number;
+  __maestroHaParityCheckedAt?: number;
 };
 
 /* ---------------- Error & Timeout Utilities ---------------- */
@@ -145,7 +157,7 @@ export function scheduleBackgroundTask(fn: () => Promise<void>): void {
 }
 
 export function triggerHaTelegramAlert(
-  eventKey: "PRIMARY_FAILOVER" | "PRIMARY_DOWN_NO_BACKUP" | "PRIMARY_RECOVERED" | "BACKUP_FAILURE" | "SYNC_ERROR",
+  eventKey: "PRIMARY_FAILOVER" | "PRIMARY_DOWN_NO_BACKUP" | "PRIMARY_RECOVERED" | "BACKUP_FAILURE" | "SYNC_ERROR" | "SYNC_RECOVERED",
   title: string,
   lines: string[] = []
 ): void {
@@ -154,6 +166,83 @@ export function triggerHaTelegramAlert(
     await sendHaEmergencyTelegramAlert(eventKey, title, lines);
   });
 }
+
+/* ---------------- Shared HA Sync Utilities ---------------- */
+
+/** ترتيب الجداول حسب علاقات المفاتيح الخارجية (الأب قبل الابن) — مستخدم في التصريف والتحقق */
+export const FK_ORDER_TABLES: string[] = [
+  "users",
+  "platforms",
+  "payment_methods",
+  "settings",
+  "email_codes",
+  "customers",
+  "accounts",
+  "push_subscriptions",
+  "profiles",
+  "rentals",
+  "payments",
+  "wallet_balances",
+  "wallet_transactions",
+  "alerts",
+  "audit_logs",
+  "whatsapp_logs",
+];
+
+function fkTableRank(table: string | null): number {
+  if (!table) return FK_ORDER_TABLES.length;
+  const idx = FK_ORDER_TABLES.indexOf(table);
+  return idx === -1 ? FK_ORDER_TABLES.length : idx;
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const HA_DUAL_DRAIN_LOCK = "maestro_ha_dual_drain";
+const HA_RECONCILE_LOCK = "maestro_ha_reconcile";
+const HA_FULL_SYNC_LOCK = "maestro_ha_full_sync";
+
+export function haAdvisoryLockSql(lockKey: string, tryVariant: boolean): string {
+  return tryVariant
+    ? `SELECT pg_try_advisory_lock(hashtext('${lockKey}')) AS ok`
+    : `SELECT pg_advisory_lock(hashtext('${lockKey}')) AS ok`;
+}
+
+export function haAdvisoryUnlockSql(lockKey: string): string {
+  return `SELECT pg_advisory_unlock(hashtext('${lockKey}')) AS ok`;
+}
+
+const DUAL_QUEUE_MAX_ATTEMPTS = 8;
+
+const DUAL_WRITE_QUEUE_DDL = [
+  `CREATE TABLE IF NOT EXISTS _ha_dual_write_queue (
+    id BIGSERIAL PRIMARY KEY,
+    batch_group VARCHAR(64) NOT NULL,
+    seq_in_batch INTEGER NOT NULL,
+    sql_text TEXT NOT NULL,
+    params_json TEXT NOT NULL DEFAULT '[]',
+    table_name VARCHAR(80),
+    inserted_id INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    last_error TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS _ha_dual_write_queue_dedupe ON _ha_dual_write_queue (batch_group, seq_in_batch)`,
+  `CREATE INDEX IF NOT EXISTS _ha_dual_write_queue_status ON _ha_dual_write_queue (status, id)`,
+];
+
+export type DrainResult = {
+  processed: number;
+  failed: number;
+  remaining: number;
+  stoppedForConnection: boolean;
+  skipped: boolean;
+};
+
+const EMPTY_DRAIN: DrainResult = { processed: 0, failed: 0, remaining: 0, stoppedForConnection: false, skipped: false };
 
 /* ---------------- SQL Normalization, Param Validation & Write Capture ---------------- */
 
@@ -419,13 +508,6 @@ export function prepareCapturedWrite(
 
 /* ---------------- Retry Queue Cleanup ---------------- */
 
-function sanitizePendingBackupQueue(): void {
-  if (!globalForHa.__maestroPendingToBackup?.length) return;
-  globalForHa.__maestroPendingToBackup = globalForHa.__maestroPendingToBackup
-    .map((batch) => batch.filter((w) => hasValidSqlParams(w.sql, w.params)))
-    .filter((batch) => batch.length > 0);
-}
-
 export async function cleanupBrokenHaSyncQueue(backupPool: Pool, force = false): Promise<number> {
   if (!globalForHa.__maestroHaQueueCleaned) {
     globalForHa.__maestroHaQueueCleaned = new WeakSet<object>();
@@ -520,62 +602,337 @@ export function scheduleDualWriteToBackup(writes: CapturedWrite[]): void {
 
     try {
       const { ensureSchemaOnPool } = await import("./schema-check");
-      await ensureSchemaOnPool(backupPool, { label: "Neon Backup" });
-      await cleanupBrokenHaSyncQueue(backupPool);
+      await ensureSchemaOnPool(backupPool, { label: "Neon Backup" }).catch(() => {});
+      await cleanupBrokenHaSyncQueue(backupPool).catch(() => {});
 
-      sanitizePendingBackupQueue();
-      if (!globalForHa.__maestroPendingToBackup) {
-        globalForHa.__maestroPendingToBackup = [];
-      }
+      // تصريف الطابور الدائم أولاً للحفاظ على الترتيب الزمني (العمليات الأقدم قبل الأحدث)
+      await kickPersistentQueueDrain().catch(() => {});
+    } catch {
+      // استمر — المسار السريع سيتولى الأمر
+    }
 
-      // إعادة تشغيل الدفعات المعلقة السليمة فقط؛ إذا فشلت دفعة قديمة بخطأ معاملات تُحذف فوراً
-      while (globalForHa.__maestroPendingToBackup.length > 0) {
-        const pendingBatch = globalForHa.__maestroPendingToBackup[0];
-        try {
-          await executeWritesOnPool(backupPool, pendingBatch);
-          globalForHa.__maestroPendingToBackup.shift();
-        } catch (replayErr: any) {
-          if (isPermanentWriteReplayError(replayErr)) {
-            console.warn("[db-ha] Dropped permanently invalid queued batch:", replayErr?.message);
-            globalForHa.__maestroPendingToBackup.shift();
-            continue;
-          }
-          throw replayErr;
-        }
-      }
-
+    try {
+      // المسار السريع: تنفيذ مباشر على Neon
       await executeWritesOnPool(backupPool, validWrites);
+      return;
     } catch (err: any) {
-      const msg = err?.message || String(err);
-      console.error("[db-ha] Dual-Write to Neon backup failed:", msg);
+      let failure = err;
 
-      // لا نعيد جدولة أي دفعة فاشلة بسبب نقص معاملات أو صياغة غير قابلة للإعادة
-      if (isPermanentWriteReplayError(err)) {
+      if (isPermanentWriteReplayError(failure)) {
+        console.warn("[db-ha] Dropped permanently invalid dual-write batch:", failure?.message);
         return;
       }
 
-      if (!globalForHa.__maestroPendingToBackup) {
-        globalForHa.__maestroPendingToBackup = [];
-      }
-      if (globalForHa.__maestroPendingToBackup.length < 200) {
-        globalForHa.__maestroPendingToBackup.push(validWrites);
-      } else {
+      // خطأ مفتاح خارجي (سجل أب مفقود في Neon مثل payments_rental_id_fkey):
+      // ننفذ مزامنة مرتبة حسب المفاتيح الخارجية وننتظرها ثم نعيد المحاولة
+      if (String(failure?.code || "") === "23503") {
         globalForHa.__maestroBackupNeedsFullSync = true;
+        try {
+          await syncPrimaryToBackupFull({ silentAlert: true });
+          await executeWritesOnPool(backupPool, validWrites);
+          return;
+        } catch (retryErr: any) {
+          failure = retryErr;
+          if (isPermanentWriteReplayError(failure)) {
+            console.warn("[db-ha] Dropped permanently invalid dual-write batch after repair:", failure?.message);
+            return;
+          }
+        }
       }
 
-      // خطأ مفتاح خارجي (سجل أب مفقود في Neon) -> مزامنة آمنة بالدمج (Upsert بدون TRUNCATE)
-      if (String(err?.code || "") === "23503" && !globalForHa.__maestroFullSyncPromise) {
-        globalForHa.__maestroBackupNeedsFullSync = true;
-        void syncPrimaryToBackupFull({ silentAlert: true }).catch(() => {});
-      }
+      const msg = failure?.message || String(failure);
+      console.error("[db-ha] Dual-Write to Neon backup failed:", msg);
 
-      triggerHaTelegramAlert("BACKUP_FAILURE", "⚠️ فشل مزامنة عملية مع القاعدة الاحتياطية (Neon)", [
-        `العملية: ${validWrites.map((w) => `${w.kind} ${w.tableName || ""}`).join("، ")}`,
-        `السبب: ${msg}`,
-        `سيتم الاحتفاظ بالتحديثات وإعادة المحاولة تلقائياً.`,
-      ]);
+      // حفظ العملية في الطابور الدائم (Neon) — يبقى حتى بعد إعادة تشغيل الخادم
+      try {
+        await enqueueDualWritesToPersistentQueue(backupPool, validWrites);
+        globalForHa.__maestroHaLastBackupFailureAt = Date.now();
+        void kickPersistentQueueDrain();
+
+        triggerHaTelegramAlert("BACKUP_FAILURE", "⚠️ فشل مزامنة عملية مع القاعدة الاحتياطية (Neon)", [
+          `العملية: ${validWrites.map((w) => `${w.kind} ${w.tableName || ""}`).join("، ")}`,
+          `السبب: ${msg}`,
+          `🛡️ تم حفظ العملية في طابور دائم وستُعاد المزامنة تلقائياً (حتى بعد إعادة تشغيل الخادم).`,
+        ]);
+      } catch (enqueueErr: any) {
+        // Neon غير متاحة أصلاً — لا مكان للحفظ؛ نفعّل علم المزامنة الكاملة وننتظر أي دورة لاحقة
+        globalForHa.__maestroBackupNeedsFullSync = true;
+        globalForHa.__maestroHaLastBackupFailureAt = Date.now();
+        console.error("[db-ha] Failed to enqueue dual-write to persistent queue:", enqueueErr?.message || enqueueErr);
+      }
     }
   });
+}
+
+/* ---------------- Persistent Dual-Write Queue (Neon-backed, survives restarts) ---------------- */
+
+async function ensureDualWriteQueueTable(poolOrClient: Pool | PoolClient): Promise<void> {
+  if (!globalForHa.__maestroHaDualQueueEnsured) {
+    globalForHa.__maestroHaDualQueueEnsured = new WeakSet<object>();
+  }
+  const target = poolOrClient as unknown as object;
+  if (globalForHa.__maestroHaDualQueueEnsured.has(target)) return;
+  for (const sql of DUAL_WRITE_QUEUE_DDL) {
+    await (poolOrClient as Pool).query(sql).catch(() => {});
+  }
+  globalForHa.__maestroHaDualQueueEnsured.add(target);
+}
+
+async function enqueueDualWritesToPersistentQueue(backupPool: Pool, batch: CapturedWrite[]): Promise<void> {
+  await ensureDualWriteQueueTable(backupPool);
+
+  const batchGroup = randomUUID();
+  const rows: any[] = [];
+  batch.forEach((w, idx) => {
+    rows.push([batchGroup, idx, w.sql, JSON.stringify(w.params ?? []), w.tableName, w.insertedId]);
+  });
+
+  const chunkSize = 100;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const values: any[] = [];
+    const tuples = chunk
+      .map((r) => {
+        const ph = r.map(() => `$${++values.length}`);
+        return `(${ph.join(", ")})`;
+      })
+      .join(", ");
+    await backupPool.query(
+      `INSERT INTO _ha_dual_write_queue (batch_group, seq_in_batch, sql_text, params_json, table_name, inserted_id)
+       VALUES ${tuples}
+       ON CONFLICT (batch_group, seq_in_batch) DO NOTHING`,
+      values
+    );
+  }
+}
+
+type QueuedGroup = {
+  batchGroup: string;
+  minId: number;
+  rank: number;
+  rows: { id: number; seq: number; sql: string; paramsJson: string; tableName: string | null; insertedId: number | null; attempts: number }[];
+};
+
+async function drainPersistentDualWriteQueueOnce(backupPool: Pool): Promise<DrainResult> {
+  const client = await backupPool.connect();
+  let acquired = false;
+  const markedSynced: number[] = [];
+  const failedRows: { id: number; attempts: number; error: string; permanent: boolean }[] = [];
+  let processed = 0;
+  let failed = 0;
+  let stoppedForConnection = false;
+
+  try {
+    await ensureDualWriteQueueTable(client);
+
+    const lockRes = await client.query(haAdvisoryLockSql(HA_DUAL_DRAIN_LOCK, true));
+    acquired = lockRes.rows?.[0]?.ok === true;
+    if (!acquired) {
+      // عملية تصريف أخرى جارية (خادم آخر/دورة أخرى) — تجنب التعارض
+      return { ...EMPTY_DRAIN, skipped: true };
+    }
+
+    const pendingRes = await client.query(
+      `SELECT id, batch_group, seq_in_batch, sql_text, params_json, table_name, inserted_id, attempts
+       FROM _ha_dual_write_queue
+       WHERE status = 'PENDING'
+       ORDER BY id ASC
+       LIMIT 4000`
+    );
+    const pendingRows = pendingRes.rows || [];
+    if (pendingRows.length === 0) {
+      return EMPTY_DRAIN;
+    }
+
+    // تجميع الدفعات وترتيبها حسب علاقات المفاتيح الخارجية (الأب قبل الابن) ثم حسب وقت الوصول
+    const groups = new Map<string, QueuedGroup>();
+    for (const r of pendingRows) {
+      const existing = groups.get(r.batch_group);
+      const g: QueuedGroup = existing || {
+        batchGroup: r.batch_group,
+        minId: Number(r.id),
+        rank: 0,
+        rows: [],
+      };
+      g.rows.push({
+        id: Number(r.id),
+        seq: Number(r.seq_in_batch),
+        sql: String(r.sql_text || ""),
+        paramsJson: String(r.params_json || "[]"),
+        tableName: r.table_name ?? null,
+        insertedId: r.inserted_id != null ? Number(r.inserted_id) : null,
+        attempts: Number(r.attempts || 0),
+      });
+      g.rank = Math.max(g.rank, fkTableRank(r.table_name ?? null));
+      g.minId = Math.min(g.minId, Number(r.id));
+      groups.set(r.batch_group, g);
+    }
+
+    const orderedGroups = [...groups.values()].sort((a, b) => a.rank - b.rank || a.minId - b.minId);
+
+    let repairSyncAttempted = false;
+
+    for (const g of orderedGroups) {
+      if (stoppedForConnection) break;
+      g.rows.sort((a, b) => a.seq - b.seq);
+
+      const writes: CapturedWrite[] = [];
+      const brokenRowIds: number[] = [];
+      for (const r of g.rows) {
+        let params: any[] = [];
+        try {
+          params = JSON.parse(r.paramsJson || "[]");
+        } catch {
+          params = [];
+        }
+        if (!hasValidSqlParams(r.sql, params)) {
+          brokenRowIds.push(r.id);
+          continue;
+        }
+        writes.push({
+          sql: r.sql,
+          params: Array.isArray(params) ? params.map((p) => (p === undefined ? null : p)) : [],
+          tableName: r.tableName,
+          insertedId: r.insertedId,
+          kind: getWriteKind(r.sql) || "UPDATE",
+        });
+      }
+      for (const id of brokenRowIds) {
+        failedRows.push({ id, attempts: DUAL_QUEUE_MAX_ATTEMPTS, error: "معاملات SQL تالفة (عدم تطابق العدّاد)", permanent: true });
+        failed++;
+      }
+      if (!writes.length) continue;
+
+      const markRowError = (rowId: number, rowAttempts: number, error: string, permanent: boolean) => {
+        failedRows.push({ id: rowId, attempts: Math.min(rowAttempts + 1, DUAL_QUEUE_MAX_ATTEMPTS), error: error.slice(0, 500), permanent });
+      };
+
+      try {
+        await executeWritesOnPool(backupPool, writes);
+        for (const r of g.rows) markedSynced.push(r.id);
+        processed++;
+        continue;
+      } catch (batchErr: any) {
+        let err = batchErr;
+
+        if (isPermanentWriteReplayError(err)) {
+          for (const r of g.rows) markRowError(r.id, r.attempts, String(err?.message || err), true);
+          failed++;
+          continue;
+        }
+
+        // مفتاح أب مفقود → مزامنة مرتبة (مرة واحدة لكل دورة تصريف) ثم إعادة محاولة
+        if (String(err?.code || "") === "23503" && !repairSyncAttempted) {
+          repairSyncAttempted = true;
+          try {
+            await syncPrimaryToBackupFull({ silentAlert: true });
+            await executeWritesOnPool(backupPool, writes);
+            for (const r of g.rows) markedSynced.push(r.id);
+            processed++;
+            continue;
+          } catch (retryErr: any) {
+            err = retryErr;
+          }
+        }
+
+        if (isConnectionFailureError(err)) {
+          // انقطاع اتصال: نبقي الدفعة PENDING ونعيد المحاولة في الدورة القادمة
+          for (const r of g.rows) markRowError(r.id, r.attempts, String(err?.message || err), false);
+          failed += g.rows.length;
+          stoppedForConnection = true;
+          break;
+        }
+
+        for (const r of g.rows) markRowError(r.id, r.attempts, String(err?.message || err), false);
+        failed++;
+      }
+    }
+
+    if (markedSynced.length > 0) {
+      await client
+        .query(`UPDATE _ha_dual_write_queue SET status = 'SYNCED', updated_at = NOW() WHERE id = ANY($1::bigint[])`, [markedSynced])
+        .catch(() => {});
+    }
+    for (const f of failedRows) {
+      await client
+        .query(
+          `UPDATE _ha_dual_write_queue SET attempts = $2, last_error = $3, status = CASE WHEN $2 >= $4 THEN 'FAILED' ELSE status END, updated_at = NOW() WHERE id = $1`,
+          [f.id, f.attempts, f.error, DUAL_QUEUE_MAX_ATTEMPTS]
+        )
+        .catch(() => {});
+    }
+
+    let remaining = 0;
+    try {
+      const remRes = await client.query(`SELECT COUNT(*)::int AS c FROM _ha_dual_write_queue WHERE status = 'PENDING'`);
+      remaining = Number(remRes.rows?.[0]?.c || 0);
+    } catch {}
+
+    if (processed > 0 && globalForHa.__maestroHaLastBackupFailureAt) {
+      globalForHa.__maestroHaLastBackupFailureAt = 0;
+      triggerHaTelegramAlert("SYNC_RECOVERED", "✅ نجحت إعادة مزامنة العمليات المعلقة مع القاعدة الاحتياطية (Neon)", [
+        `تم إرسال ${processed} عملية معلقة إلى Neon بنجاح بعد فشل سابق.`,
+        remaining > 0 ? `العمليات المتبقية: ${remaining}` : `الطابور الدائم أصبح فارغاً بالكامل.`,
+      ]);
+    }
+
+    return { processed, failed, remaining, stoppedForConnection, skipped: false };
+  } catch (err: any) {
+    // فشل غير متوقع (مثل تعذر الاتصال بـ Neon نفسها)
+    return { ...EMPTY_DRAIN, stoppedForConnection: isConnectionFailureError(err) };
+  } finally {
+    if (acquired) {
+      await client.query(haAdvisoryUnlockSql(HA_DUAL_DRAIN_LOCK)).catch(() => {});
+    }
+    client.release();
+  }
+}
+
+export function kickPersistentQueueDrain(): Promise<DrainResult> {
+  if (globalForHa.__maestroHaDrainPromise) {
+    return globalForHa.__maestroHaDrainPromise;
+  }
+
+  globalForHa.__maestroHaDrainPromise = (async () => {
+    const { getRawPools } = await import("@/db");
+    const { backupUrl, getBackupPool } = getRawPools();
+    if (!backupUrl) return EMPTY_DRAIN;
+    const backupPool = getBackupPool();
+    if (!backupPool) return EMPTY_DRAIN;
+
+    const res = await drainPersistentDualWriteQueueOnce(backupPool);
+
+    if (res.stoppedForConnection && res.remaining > 0) {
+      // إعادة محاولة تلقائية بعد مهلة (وأي طلب جديد يعيد المحاولة أيضاً — الطابور دائم)
+      setTimeout(() => {
+        void kickPersistentQueueDrain();
+      }, 20_000);
+    }
+    return res;
+  })()
+    .catch(() => EMPTY_DRAIN)
+    .finally(() => {
+      globalForHa.__maestroHaDrainPromise = null;
+    });
+
+  return globalForHa.__maestroHaDrainPromise;
+}
+
+export async function getPersistentQueueStats(backupPool: Pool): Promise<{ pending: number; failed: number }> {
+  try {
+    const res = await backupPool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE status = 'PENDING')::int AS pending,
+         COUNT(*) FILTER (WHERE status = 'FAILED')::int AS failed
+       FROM _ha_dual_write_queue`
+    );
+    return {
+      pending: Number(res.rows?.[0]?.pending || 0),
+      failed: Number(res.rows?.[0]?.failed || 0),
+    };
+  } catch {
+    return { pending: 0, failed: 0 };
+  }
 }
 
 /* ---------------- Failover Queue (Backup -> Primary Recovery) ---------------- */
@@ -603,23 +960,21 @@ export function scheduleFailoverWriteLog(writes: CapturedWrite[]): void {
   });
 }
 
-export async function reconcileFailoverWritesToPrimary(): Promise<number> {
-  if (globalForHa.__maestroReconcilingPromise) {
-    return globalForHa.__maestroReconcilingPromise;
-  }
+const RECONCILE_MAX_ATTEMPTS = 3;
+const RECONCILE_RETRY_BASE_MS = 3000;
 
-  globalForHa.__maestroReconcilingPromise = (async () => {
-    const { getRawPools } = await import("@/db");
-    const { primaryPool, getBackupPool } = getRawPools();
-    const backupPool = getBackupPool();
-    if (!primaryPool || !backupPool) return 0;
+async function reconcileFailoverWritesOnce(): Promise<{ synced: number; remaining: number }> {
+  const { getRawPools } = await import("@/db");
+  const { primaryPool, getBackupPool } = getRawPools();
+  const backupPool = getBackupPool();
+  if (!primaryPool || !backupPool) return { synced: 0, remaining: 0 };
 
-    const { ensureSchemaOnPool, syncSequencesOnQueryable } = await import("./schema-check");
-    await ensureSchemaOnPool(primaryPool, { label: "Supabase Primary" });
+  const { ensureSchemaOnPool, syncSequencesOnQueryable } = await import("./schema-check");
+  await ensureSchemaOnPool(primaryPool, { label: "Supabase Primary" });
 
-    await backupPool
-      .query(
-        `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
+  await backupPool
+    .query(
+      `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
           id SERIAL PRIMARY KEY,
           sql_text TEXT NOT NULL,
           params_json TEXT NOT NULL DEFAULT '[]',
@@ -628,16 +983,29 @@ export async function reconcileFailoverWritesToPrimary(): Promise<number> {
           synced BOOLEAN NOT NULL DEFAULT FALSE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )`
-      )
-      .catch(() => {});
+    )
+    .catch(() => {});
 
-    await cleanupBrokenHaSyncQueue(backupPool, true);
+  await cleanupBrokenHaSyncQueue(backupPool, true);
+
+  const lockClient = await backupPool.connect();
+  let lockAcquired = false;
+  try {
+    const lockRes = await lockClient.query(haAdvisoryLockSql(HA_RECONCILE_LOCK, true)).catch(() => null);
+    lockAcquired = lockRes?.rows?.[0]?.ok === true;
+    if (!lockAcquired) {
+      // عملية مزامنة عكسية جارية بالفعل (خادم آخر) — لا تكرار ولا تعارض
+      const remRes = await backupPool
+        .query(`SELECT COUNT(*)::int AS c FROM _ha_sync_queue WHERE synced = FALSE`)
+        .catch(() => null);
+      return { synced: 0, remaining: Number(remRes?.rows?.[0]?.c ?? 0) };
+    }
 
     const pendingRes = await backupPool.query(
       `SELECT id, sql_text, params_json, table_name, inserted_id FROM _ha_sync_queue WHERE synced = FALSE ORDER BY id ASC LIMIT 2000`
     );
     const rows = pendingRes.rows || [];
-    if (rows.length === 0) return 0;
+    if (rows.length === 0) return { synced: 0, remaining: 0 };
 
     const syncedIds: number[] = [];
     const primaryClient = await primaryPool.connect();
@@ -684,16 +1052,58 @@ export async function reconcileFailoverWritesToPrimary(): Promise<number> {
       );
     }
 
-    return syncedIds.length;
+    const remRes = await backupPool
+      .query(`SELECT COUNT(*)::int AS c FROM _ha_sync_queue WHERE synced = FALSE`)
+      .catch(() => null);
+    return { synced: syncedIds.length, remaining: Number(remRes?.rows?.[0]?.c || 0) };
+  } finally {
+    if (lockAcquired) {
+      await lockClient.query(haAdvisoryUnlockSql(HA_RECONCILE_LOCK)).catch(() => {});
+    }
+    lockClient.release();
+  }
+}
+
+export async function reconcileFailoverWritesToPrimary(): Promise<{ synced: number; remaining: number }> {
+  if (globalForHa.__maestroReconcilingPromise) {
+    return globalForHa.__maestroReconcilingPromise;
+  }
+
+  globalForHa.__maestroReconcilingPromise = (async () => {
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= RECONCILE_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await reconcileFailoverWritesOnce();
+      } catch (err) {
+        lastErr = err;
+        // إعادة المحاولة تلقائياً عند انقطاع الاتصال (مثل Connection timeout عند عودة Supabase)
+        if (!isConnectionFailureError(err) || attempt >= RECONCILE_MAX_ATTEMPTS) break;
+        await sleep(RECONCILE_RETRY_BASE_MS * attempt);
+      }
+    }
+    throw lastErr;
   })()
+    .then((res) => {
+      if (globalForHa.__maestroHaLastReconcileFailureAt) {
+        globalForHa.__maestroHaLastReconcileFailureAt = 0;
+        triggerHaTelegramAlert("SYNC_RECOVERED", "✅ تمت مزامنة عمليات الطوارئ المعلقة مع Supabase بنجاح", [
+          res.synced > 0
+            ? `🔄 تمت إعادة مزامنة ${res.synced} عملية طوارئ إلى Supabase بعد فشل سابق.`
+            : `✨ طابور عمليات الطوارئ أصبح فارغاً بالكامل — لا توجد عمليات معلقة.`,
+          `العمليات المتبقية المعلقة: ${Math.max(res.remaining, 0)}`,
+        ]);
+      }
+      return res;
+    })
     .catch((err) => {
       const msg = err?.message || String(err);
       console.error("[db-ha] Failover recovery sync error:", msg);
+      globalForHa.__maestroHaLastReconcileFailureAt = Date.now();
       triggerHaTelegramAlert("SYNC_ERROR", "⚠️ تعذر مزامنة بعض عمليات الطوارئ عند عودة Supabase", [
         `السبب: ${msg}`,
-        `يمكنك استخدام زر "مزامنة القاعدة الاحتياطية الآن" أو مراجعة السجل.`,
+        `🔁 سيتم إعادة المحاولة تلقائياً مع كل فحص صحة أو عملية جديدة — العمليات محفوظة في طابور دائم ولا تُفقد.`,
       ]);
-      return 0;
+      return { synced: 0, remaining: -1 };
     })
     .finally(() => {
       globalForHa.__maestroReconcilingPromise = null;
@@ -713,15 +1123,22 @@ export function schedulePrimaryRecoveryProbe(): void {
       if (!primaryPool) return;
 
       await withTimeout(primaryPool.query("SELECT 1"), PRIMARY_TIMEOUT_MS, "Primary Recovery Probe");
-      const syncedCount = await reconcileFailoverWritesToPrimary();
+      const reconcileRes = await reconcileFailoverWritesToPrimary().catch(() => null);
       globalForHa.__maestroFailoverUntil = 0;
 
+      // تصريف الطابور الدائم للكتابات المزدوجة المعلقة أيضاً بعد عودة الأساسية
+      void kickPersistentQueueDrain();
+
+      const syncedCount = reconcileRes?.synced ?? 0;
       console.info(`[db-ha] Supabase recovered! Synced ${syncedCount} failover write(s) back to Primary.`);
       triggerHaTelegramAlert("PRIMARY_RECOVERED", "✅ عادت قاعدة البيانات الأساسية (Supabase) للعمل", [
         `تم إنهاء وضع الطوارئ والعودة إلى التشغيل الطبيعي عبر Supabase.`,
         syncedCount > 0
           ? `🔄 تمت مزامنة ${syncedCount} عملية جديدة مسجلة أثناء الطوارئ من Neon إلى Supabase بنجاح.`
           : `✨ لم تكن هناك عمليات معلقة تحتاج للمزامنة.`,
+        reconcileRes && reconcileRes.remaining > 0
+          ? `⏳ بقيت ${reconcileRes.remaining} عملية معلقة — إعادة المحاولة جارية تلقائياً دون فقدان.`
+          : ``,
       ]);
     } catch {
       globalForHa.__maestroFailoverUntil = Date.now() + FAILOVER_WINDOW_MS;
@@ -767,6 +1184,7 @@ export async function probeBothDatabases(): Promise<BothDatabasesHealth> {
   ]);
 
   let pendingFailoverWrites = 0;
+  let pendingDualWrites = 0;
   if (backupHealth.connected && backupPool) {
     try {
       await cleanupBrokenHaSyncQueue(backupPool);
@@ -777,10 +1195,34 @@ export async function probeBothDatabases(): Promise<BothDatabasesHealth> {
     } catch {
       pendingFailoverWrites = 0;
     }
-  }
 
-  sanitizePendingBackupQueue();
-  const pendingDualWrites = globalForHa.__maestroPendingToBackup?.length ?? 0;
+    // عدّاد الطابور الدائم (يبقى محفوظاً في Neon حتى بعد إعادة تشغيل الخادم)
+    try {
+      const stats = await getPersistentQueueStats(backupPool);
+      pendingDualWrites = stats.pending;
+    } catch {
+      pendingDualWrites = 0;
+    }
+
+    // الإصلاح الذاتي التلقائي عند توفر القاعدتين (عبر after() لضمان الاستمرار بعد إغلاق الطلب)
+    if (primaryHealth.connected) {
+      if (pendingFailoverWrites > 0) {
+        scheduleBackgroundTask(async () => {
+          await reconcileFailoverWritesToPrimary().catch(() => {});
+        });
+      }
+      if (pendingDualWrites > 0) {
+        scheduleBackgroundTask(async () => {
+          await kickPersistentQueueDrain().catch(() => {});
+        });
+      }
+      if (globalForHa.__maestroBackupNeedsFullSync) {
+        scheduleBackgroundTask(async () => {
+          await syncPrimaryToBackupFull({ silentAlert: true }).catch(() => {});
+        });
+      }
+    }
+  }
 
   if (primaryHealth.configured && !primaryHealth.connected) {
     triggerHaTelegramAlert("PRIMARY_FAILOVER", "🚨 تنبيه: تعذر الاتصال بقاعدة البيانات الأساسية (Supabase)", [
@@ -797,6 +1239,49 @@ export async function probeBothDatabases(): Promise<BothDatabasesHealth> {
     ]);
   }
 
+  // تحقق تطابق المحتوى للجداول الحرجة (أرصدة، مدفوعات، اشتراكات، مستخدمون) — مرة كل 5 دقائق كحد أقصى
+  let parity: ParitySummary | undefined;
+  if (
+    primaryHealth.connected &&
+    backupHealth.connected &&
+    Date.now() - (globalForHa.__maestroHaParityCheckedAt || 0) > 5 * 60 * 1000
+  ) {
+    globalForHa.__maestroHaParityCheckedAt = Date.now();
+    try {
+      const parityResult = await verifyPrimaryBackupParity({
+        tables: ["users", "wallet_balances", "payments", "rentals"],
+        maxCompareRows: 20_000,
+      });
+      parity = parityToSummary(parityResult);
+      let mismatched = parity.tables.filter((t) => !t.matched).map((t) => t.table);
+      if (mismatched.length > 0) {
+        // تأكيد بعد مهلة قصيرة — كتابة جارية لحظة الفحص قد تعطي عدم تطابق زائفاً
+        await sleep(2500);
+        const confirmResult = await verifyPrimaryBackupParity({
+          tables: mismatched,
+          maxCompareRows: 20_000,
+        }).catch(() => null);
+        if (confirmResult) {
+          parity.tables = parity.tables.map((t) => {
+            const c = confirmResult.tables.find((x) => x.table === t.table);
+            return c ? { table: c.table, primaryRows: c.primaryRows, backupRows: c.backupRows, matched: c.matched } : t;
+          });
+          parity.matched = parity.tables.every((t) => t.matched);
+          mismatched = parity.tables.filter((t) => !t.matched).map((t) => t.table);
+        }
+      }
+      if (mismatched.length > 0) {
+        console.warn(`[db-ha] Health parity mismatch detected in: ${mismatched.join(", ")}`);
+        // عدم التطابق مؤكد → تشغيل مزامنة إصلاح كاملة (مرتبة حسب المفاتيح الخارجية) في الخلفية
+        scheduleBackgroundTask(async () => {
+          await syncPrimaryToBackupFull({ silentAlert: true }).catch(() => {});
+        });
+      }
+    } catch {
+      parity = undefined;
+    }
+  }
+
   return {
     mode: status.mode,
     primary: primaryHealth,
@@ -806,6 +1291,7 @@ export async function probeBothDatabases(): Promise<BothDatabasesHealth> {
       pendingDualWrites,
     },
     checkedAt: new Date().toISOString(),
+    parity,
   };
 }
 
@@ -1107,7 +1593,7 @@ async function batchUpsertRows(
 
 export async function syncPrimaryToBackupFull(opts?: {
   silentAlert?: boolean;
-}): Promise<{ counts: Record<string, number>; durationMs: number }> {
+}): Promise<{ counts: Record<string, number>; durationMs: number; verification?: ParitySummary | null }> {
   if (globalForHa.__maestroFullSyncPromise) {
     return globalForHa.__maestroFullSyncPromise;
   }
@@ -1125,64 +1611,162 @@ export async function syncPrimaryToBackupFull(opts?: {
       throw new Error("القاعدة الاحتياطية (FALLBACK_DATABASE_URL) غير مضبوطة.");
     }
 
-    // 1. فحص توفر القاعدتين
-    await withTimeout(primaryPool.query("SELECT 1"), 4000, "Supabase Primary");
-    await withTimeout(backupPool.query("SELECT 1"), 6000, "Neon Backup");
-
-    // 2. تصريف طابور الطوارئ من Neon -> Supabase أولاً قبل المزامنة
-    await reconcileFailoverWritesToPrimary().catch(() => {});
-
-    // 3. ضمان تطابق المخطط على الطرفين
-    const { ensureSchemaOnPool, syncSequencesOnQueryable } = await import("./schema-check");
-    await Promise.all([
-      ensureSchemaOnPool(primaryPool, { label: "Supabase Primary" }),
-      ensureSchemaOnPool(backupPool, { force: true, label: "Neon Backup" }),
-    ]);
-
-    // 4. سحب جميع الجداول الـ 16 بالتوازي من الأساسية (Supabase)
-    const snapshots = await Promise.all(
-      FULL_SYNC_TABLES.map(async (spec) => {
-        const orderBy = spec.hasId ? `ORDER BY id ASC` : "";
-        const res = await primaryPool.query(
-          `SELECT ${spec.columns.map((c) => `"${c}"`).join(", ")} FROM "${spec.table}" ${orderBy}`
-        );
-        return { spec, rows: res.rows || [] };
-      })
-    );
-
-    // 5. دمج آمن (Safe Upsert بدون أي TRUNCATE أو حذف) في Neon داخل معاملة ذرية
-    const backupClient = await backupPool.connect();
-    const counts: Record<string, number> = {};
+    // 0. قفل تزامن على Neon — يمنع تشغيل مزامنتين كاملتين بالتزامن (خادمان مختلفان على Vercel مثلاً)
+    const lockClient = await backupPool.connect();
+    let lockAcquired = false;
     try {
-      await backupClient.query("BEGIN");
-
-      for (const { spec, rows } of snapshots) {
-        await batchUpsertRows(backupClient, spec, rows);
-        counts[spec.table] = rows.length;
+      const lockDeadline = Date.now() + FULL_SYNC_LOCK_WAIT_MS;
+      while (Date.now() < lockDeadline) {
+        const lockRes = await lockClient.query(haAdvisoryLockSql(HA_FULL_SYNC_LOCK, true)).catch(() => null);
+        if (lockRes?.rows?.[0]?.ok === true) {
+          lockAcquired = true;
+          break;
+        }
+        await sleep(1500);
       }
-
-      await syncSequencesOnQueryable(backupClient);
-      await backupClient.query(`UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE`).catch(() => {});
-      await backupClient.query("COMMIT");
-    } catch (err) {
-      await backupClient.query("ROLLBACK").catch(() => {});
-      throw err;
-    } finally {
-      backupClient.release();
+      if (!lockAcquired) {
+        throw new Error("هناك مزامنة كاملة جارية بالفعل (قفل تزامن Neon) — تم تجاهل الطلب المكرر.");
+      }
+    } catch (lockErr) {
+      lockClient.release();
+      throw lockErr;
     }
 
-    globalForHa.__maestroPendingToBackup = [];
-    globalForHa.__maestroBackupNeedsFullSync = false;
+    try {
+      // 1. فحص توفر القاعدتين
+      await withTimeout(primaryPool.query("SELECT 1"), 4000, "Supabase Primary");
+      await withTimeout(backupPool.query("SELECT 1"), 6000, "Neon Backup");
 
-    const durationMs = Date.now() - started;
-    console.info(`[db-ha] Safe Upsert sync Supabase -> Neon completed in ${durationMs}ms.`);
-    return { counts, durationMs };
+      // 2. تصريف طابور الطوارئ من Neon -> Supabase أولاً قبل المزامنة
+      const reconcileRes = await reconcileFailoverWritesToPrimary().catch(() => ({ synced: 0, remaining: -1 }));
+
+      // معرفات عناصر طابور الطوارئ قبل المزامنة — تُعلَّم مُزامنة فقط إذا نجح تصريفها إلى الأساسية (حماية من الفقدان)
+      const preReconcileIdsRes = await backupPool
+        .query(`SELECT id FROM _ha_sync_queue WHERE synced = FALSE`)
+        .catch(() => null);
+      const preReconcileIds = (preReconcileIdsRes?.rows || []).map((r: any) => Number(r.id));
+
+      // 3. ضمان تطابق المخطط على الطرفين
+      const { ensureSchemaOnPool, syncSequencesOnQueryable } = await import("./schema-check");
+      await Promise.all([
+        ensureSchemaOnPool(primaryPool, { label: "Supabase Primary" }),
+        ensureSchemaOnPool(backupPool, { force: true, label: "Neon Backup" }),
+      ]);
+
+      // 4. سحب جميع الجداول بالتوازي من الأساسية (Supabase) — بترتيب المفاتيح الخارجية
+      // (مع محلل طوابع زمنية خام للحفاظ على دقة الميكروثانية كاملة)
+      const snapshots = await Promise.all(
+        FULL_SYNC_TABLES.map(async (spec) => {
+          const orderBy = spec.hasId ? `ORDER BY id ASC` : "";
+          const res = await primaryPool.query({
+            text: `SELECT ${spec.columns.map((c) => `"${c}"`).join(", ")} FROM "${spec.table}" ${orderBy}`,
+            types: RAW_TIMESTAMP_TYPE_OVERRIDES,
+          } as any);
+          return { spec, rows: res.rows || [] };
+        })
+      );
+
+      // 5. دمج آمن (Safe Upsert بدون أي TRUNCATE أو حذف) في Neon داخل معاملة ذرية
+      const backupClient = await backupPool.connect();
+      const counts: Record<string, number> = {};
+      try {
+        await backupClient.query("BEGIN");
+
+        for (const { spec, rows } of snapshots) {
+          await batchUpsertRows(backupClient, spec, rows);
+          counts[spec.table] = rows.length;
+        }
+
+        await syncSequencesOnQueryable(backupClient);
+        await backupClient.query("COMMIT");
+      } catch (err) {
+        await backupClient.query("ROLLBACK").catch(() => {});
+        throw err;
+      } finally {
+        backupClient.release();
+      }
+
+      // بعد نجاح المزامنة: الـ snapshot من الأساسية يحتوي كل عمليات الطابور الدائم → تعليمها SYNCED
+      try {
+        await ensureDualWriteQueueTable(backupPool);
+        await backupPool
+          .query(`UPDATE _ha_dual_write_queue SET status = 'SYNCED', updated_at = NOW() WHERE status = 'PENDING'`)
+          .catch(() => {});
+      } catch {}
+
+      // طابور الطوارئ يُعلَّم مُزامناً فقط إذا نجح تصريفه بالكامل إلى الأساسية — لا فقدان عمليات
+      if (reconcileRes.remaining !== -1 && preReconcileIds.length > 0) {
+        await backupPool
+          .query(`UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE AND id = ANY($1::int[])`, [preReconcileIds])
+          .catch(() => {});
+      }
+
+      // 6. تحقق فعلي من تطابق المحتوى بين القاعدتين (checksum لكل صف — ليس الأعداد فقط)
+      let verification: ParitySummary | null = null;
+      try {
+        const parity = await verifyPrimaryBackupParity({ maxCompareRows: PARITY_MAX_ROWS });
+        verification = parityToSummary(parity);
+
+        if (!parity.matched) {
+          const mismatchedTables = parity.tables.filter((t) => !t.matched).map((t) => t.table);
+          if (mismatchedTables.length > 0) {
+            console.warn(`[db-ha] Parity mismatch after sync, targeted re-sync: ${mismatchedTables.join(", ")}`);
+            await resyncSpecifiedTables(backupPool, mismatchedTables);
+            const reverify = await verifyPrimaryBackupParity({ tables: mismatchedTables, maxCompareRows: PARITY_MAX_ROWS });
+            for (const t of reverify.tables) {
+              const idx = verification.tables.findIndex((x) => x.table === t.table);
+              if (idx >= 0) verification.tables[idx] = { table: t.table, primaryRows: t.primaryRows, backupRows: t.backupRows, matched: t.matched };
+              else verification.tables.push({ table: t.table, primaryRows: t.primaryRows, backupRows: t.backupRows, matched: t.matched });
+            }
+            verification.matched = verification.tables.every((t) => t.matched);
+          }
+        }
+
+        const mismatched = verification.tables.filter((t) => !t.matched).map((t) => t.table);
+        if (verification.matched) {
+          console.info(`[db-ha] Parity verification PASSED — content identical across both databases.`);
+        } else {
+          console.warn(`[db-ha] Parity verification FAILED for tables: ${mismatched.join(", ")}`);
+        }
+      } catch (verifyErr: any) {
+        console.warn("[db-ha] Parity verification error:", verifyErr?.message || verifyErr);
+        verification = null;
+      }
+
+      globalForHa.__maestroBackupNeedsFullSync = false;
+
+      const durationMs = Date.now() - started;
+      console.info(
+        `[db-ha] Safe Upsert sync Supabase -> Neon completed in ${durationMs}ms. ContentMatched=${verification?.matched ?? "unknown"}`
+      );
+
+      // تنبيه نجاح بعد فشل سابق — إغلاق دائرة التنبيهات
+      if (globalForHa.__maestroHaLastBackupFailureAt || globalForHa.__maestroHaLastFullSyncFailureAt) {
+        globalForHa.__maestroHaLastBackupFailureAt = 0;
+        globalForHa.__maestroHaLastFullSyncFailureAt = 0;
+        triggerHaTelegramAlert("SYNC_RECOVERED", "✅ نجحت المزامنة الكاملة مع القاعدة الاحتياطية (Neon)", [
+          verification?.matched
+            ? `✅ تحقق المحتوى: تطابق كامل بين Supabase و Neon (checksum لكل صف).`
+            : `⚠️ اكتملت المزامنة لكن تحقق المحتوى غير حاسم — راجع سجل المزامنة.`,
+          `المدة: ${(durationMs / 1000).toFixed(1)} ثانية`,
+        ]);
+      }
+
+      return { counts, durationMs, verification };
+    } finally {
+      if (lockAcquired) {
+        await lockClient.query(haAdvisoryUnlockSql(HA_FULL_SYNC_LOCK)).catch(() => {});
+      }
+      lockClient.release();
+    }
   })()
     .catch((err) => {
       const msg = err?.message || String(err);
+      globalForHa.__maestroHaLastFullSyncFailureAt = Date.now();
       if (!opts?.silentAlert) {
         triggerHaTelegramAlert("BACKUP_FAILURE", "⚠️ فشلت المزامنة الآمنة مع القاعدة الاحتياطية (Neon)", [
           `السبب: ${msg}`,
+          `🔁 إعادة المحاولة تلقائية مع كل فحص صحة أو عملية جديدة — لا تُفقد أي بيانات.`,
         ]);
       }
       throw err;
@@ -1192,4 +1776,219 @@ export async function syncPrimaryToBackupFull(opts?: {
     });
 
   return globalForHa.__maestroFullSyncPromise;
+}
+
+/* ---------------- Content Parity Verification (Supabase <-> Neon, row-level checksums) ---------------- */
+
+export type ParityRow = {
+  table: string;
+  primaryRows: number;
+  backupRows: number;
+  primaryChecksum: string;
+  backupChecksum: string;
+  matched: boolean;
+  missingIdsOnBackup: number[];
+  missingIdsOnPrimary: number[];
+};
+
+export type ParityResult = {
+  matched: boolean;
+  durationMs: number;
+  tables: ParityRow[];
+};
+
+export type ParitySummary = {
+  matched: boolean;
+  checkedAt: string;
+  tables: { table: string; primaryRows: number; backupRows: number; matched: boolean }[];
+};
+
+const PARITY_MAX_ROWS = 50_000;
+const FULL_SYNC_LOCK_WAIT_MS = 45_000;
+
+// طوابع زمنية خام (نص كامل بدقة الميكروثانية) — ضروري لتطابق checksum المحتوى بين القاعدتين
+// لأن تحويلها لـ Date يفقد الميكروثانية (دقة JS ميلي ثانية فقط)
+const RAW_TIMESTAMP_OIDS = new Set([1114, 1184]); // timestamp, timestamptz
+const RAW_TIMESTAMP_TYPE_OVERRIDES = {
+  getTypeParser(oid: number, format?: string) {
+    if (RAW_TIMESTAMP_OIDS.has(oid)) return (v: string) => v;
+    return pgTypes.getTypeParser(oid, format as any);
+  },
+};
+
+function parityToSummary(p: ParityResult): ParitySummary {
+  return {
+    matched: p.matched,
+    checkedAt: new Date().toISOString(),
+    tables: p.tables.map((t) => ({
+      table: t.table,
+      primaryRows: t.primaryRows,
+      backupRows: t.backupRows,
+      matched: t.matched,
+    })),
+  };
+}
+
+async function getTableColumnList(client: Pool | PoolClient, table: string): Promise<string[]> {
+  const res = await (client as Pool).query(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 ORDER BY ordinal_position`,
+    [table]
+  );
+  return (res.rows || []).map((r: any) => String(r.column_name));
+}
+
+function parityChecksumSql(table: string, pk: string, cols: string[], maxRows: number): string {
+  const obj = cols.map((c) => `'${c}', "${c}"::text`).join(", ");
+  return `SELECT COUNT(*)::int AS cnt, MD5(COALESCE(string_agg(h, '' ORDER BY pk), '')) AS chk
+    FROM (
+      SELECT "${pk}" AS pk, md5(json_build_object(${obj})::text) AS h
+      FROM "${table}" ORDER BY "${pk}" ASC LIMIT ${maxRows}
+    ) s`;
+}
+
+async function checksumTableOnClient(
+  client: PoolClient,
+  table: string,
+  pk: string,
+  cols: string[],
+  maxRows: number
+): Promise<{ cnt: number; chk: string }> {
+  await client.query("BEGIN");
+  try {
+    await client.query("SET LOCAL TIME ZONE 'UTC'");
+    const res = await client.query(parityChecksumSql(table, pk, cols, maxRows));
+    return {
+      cnt: Number(res.rows?.[0]?.cnt || 0),
+      chk: String(res.rows?.[0]?.chk || ""),
+    };
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+  }
+}
+
+/**
+ * تحقق تطابق المحتوى صف-بصف بين Supabase و Neon عبر checksum (md5 لكل صف بالأعمدة المشتركة).
+ * يحدد أيضاً المعرفات المفقودة في كل اتجاه — وليس عدد الصفوف فقط.
+ */
+export async function verifyPrimaryBackupParity(opts?: {
+  tables?: string[];
+  maxCompareRows?: number;
+}): Promise<ParityResult> {
+  const started = Date.now();
+  const { getRawPools } = await import("@/db");
+  const { primaryPool, getBackupPool, backupUrl, primaryUrl } = getRawPools();
+  if (!primaryUrl || !primaryPool) throw new Error("قاعدة البيانات الأساسية غير مضبوطة.");
+  const backupPool = getBackupPool();
+  if (!backupUrl || !backupPool) throw new Error("القاعدة الاحتياطية غير مضبوطة.");
+
+  const maxRows = Math.max(100, Math.min(opts?.maxCompareRows ?? PARITY_MAX_ROWS, PARITY_MAX_ROWS));
+  const wanted = opts?.tables?.length ? new Set(opts.tables) : null;
+  const specs = FULL_SYNC_TABLES.filter((s) => !wanted || wanted.has(s.table));
+
+  const pClient = await primaryPool.connect();
+  const bClient = await backupPool.connect();
+  const tables: ParityRow[] = [];
+  try {
+    for (const spec of specs) {
+      try {
+        const [pCols, bCols] = await Promise.all([
+          getTableColumnList(pClient, spec.table),
+          getTableColumnList(bClient, spec.table),
+        ]);
+        const bSet = new Set(bCols);
+        const cols = pCols.filter((c) => bSet.has(c));
+        if (!cols.length || !pCols.includes(spec.pk) || !bCols.includes(spec.pk)) {
+          // جدول غير موجود أو بلا أعمدة مشتركة على أحد الطرفين — يُعتبر عدم تطابق
+          tables.push({
+            table: spec.table,
+            primaryRows: -1,
+            backupRows: -1,
+            primaryChecksum: "",
+            backupChecksum: "",
+            matched: false,
+            missingIdsOnBackup: [],
+            missingIdsOnPrimary: [],
+          });
+          continue;
+        }
+
+        const [pSum, bSum] = await Promise.all([
+          checksumTableOnClient(pClient, spec.table, spec.pk, cols, maxRows),
+          checksumTableOnClient(bClient, spec.table, spec.pk, cols, maxRows),
+        ]);
+
+        const matched = pSum.cnt === bSum.cnt && pSum.chk === bSum.chk;
+        let missingIdsOnBackup: number[] = [];
+        let missingIdsOnPrimary: number[] = [];
+
+        if (!matched) {
+          try {
+            const [pIds, bIds] = await Promise.all([
+              pClient.query(`SELECT "${spec.pk}" AS pk FROM "${spec.table}" ORDER BY "${spec.pk}" ASC LIMIT 100000`),
+              bClient.query(`SELECT "${spec.pk}" AS pk FROM "${spec.table}" ORDER BY "${spec.pk}" ASC LIMIT 100000`),
+            ]);
+            const pIdSet = new Set((pIds.rows || []).map((r: any) => Number(r.pk)));
+            const bIdSet = new Set((bIds.rows || []).map((r: any) => Number(r.pk)));
+            missingIdsOnBackup = [...pIdSet].filter((id) => !bIdSet.has(id)).slice(0, 25);
+            missingIdsOnPrimary = [...bIdSet].filter((id) => !pIdSet.has(id)).slice(0, 25);
+          } catch {}
+        }
+
+        tables.push({
+          table: spec.table,
+          primaryRows: pSum.cnt,
+          backupRows: bSum.cnt,
+          primaryChecksum: pSum.chk.slice(0, 10),
+          backupChecksum: bSum.chk.slice(0, 10),
+          matched,
+          missingIdsOnBackup,
+          missingIdsOnPrimary,
+        });
+      } catch (tErr: any) {
+        console.warn(`[db-ha] Parity check failed for table ${spec.table}:`, tErr?.message || tErr);
+        tables.push({
+          table: spec.table,
+          primaryRows: -1,
+          backupRows: -1,
+          primaryChecksum: "",
+          backupChecksum: "",
+          matched: false,
+          missingIdsOnBackup: [],
+          missingIdsOnPrimary: [],
+        });
+      }
+    }
+    return { matched: tables.every((t) => t.matched), durationMs: Date.now() - started, tables };
+  } finally {
+    pClient.release();
+    bClient.release();
+  }
+}
+
+/** إعادة مزامنة موجهة لجداول محددة غير متطابقة (بدون حذف — Upsert فقط) */
+async function resyncSpecifiedTables(backupPool: Pool, tableNames: string[]): Promise<void> {
+  const { getRawPools } = await import("@/db");
+  const { primaryPool } = getRawPools();
+  if (!primaryPool) return;
+  const specs = FULL_SYNC_TABLES.filter((s) => tableNames.includes(s.table));
+  const { syncSequencesOnQueryable } = await import("./schema-check");
+
+  for (const spec of specs) {
+    const res = await primaryPool.query({
+      text: `SELECT ${spec.columns.map((c) => `"${c}"`).join(", ")} FROM "${spec.table}" ORDER BY id ASC`,
+      types: RAW_TIMESTAMP_TYPE_OVERRIDES,
+    } as any);
+    const client = await backupPool.connect();
+    try {
+      await client.query("BEGIN");
+      await batchUpsertRows(client, spec, res.rows || []);
+      await syncSequencesOnQueryable(client);
+      await client.query("COMMIT");
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
 }

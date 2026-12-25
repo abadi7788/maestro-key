@@ -315,12 +315,19 @@ export async function POST(req: Request) {
     if (action === "syncNeon") {
       const result = await syncPrimaryToBackupFull();
       const ha = await probeBothDatabases();
+      const mismatchedTables = result.verification?.tables.filter((t) => !t.matched).map((t) => t.table) || [];
       await audit(
         admin,
         "HA_SYNC_NEON",
         "backup",
         null,
-        `مزامنة كاملة للقاعدة الاحتياطية (Neon): ${result.counts.customers ?? 0} عميل، ${result.counts.rentals ?? 0} اشتراك في ${result.durationMs}ms`
+        `مزامنة كاملة للقاعدة الاحتياطية (Neon): ${result.counts.customers ?? 0} عميل، ${result.counts.rentals ?? 0} اشتراك في ${result.durationMs}ms — ${
+          result.verification?.matched
+            ? "✅ تحقق تطابق المحتوى: ناجح"
+            : result.verification
+            ? `⚠️ تحقق تطابق المحتوى: جداول غير متطابقة (${mismatchedTables.join(", ") || "غير محددة"})`
+            : "تحقق المحتوى غير حاسم"
+        }`
       );
       return Response.json({ ok: true, ...result, ha });
     }

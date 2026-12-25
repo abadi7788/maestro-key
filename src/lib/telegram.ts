@@ -22,7 +22,8 @@ export type HaAlertEventKey =
   | "PRIMARY_DOWN_NO_BACKUP"
   | "PRIMARY_RECOVERED"
   | "BACKUP_FAILURE"
-  | "SYNC_ERROR";
+  | "SYNC_ERROR"
+  | "SYNC_RECOVERED";
 
 function getTelegramConfig() {
   const token = (process.env.TELEGRAM_BOT_TOKEN || "").trim();

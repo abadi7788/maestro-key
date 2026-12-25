@@ -53,7 +53,7 @@ function buildPoolConfig(rawUrl: string, isBackup = false): PoolConfig {
 
   const config: PoolConfig = {
     connectionString,
-    max: isBackup ? 3 : 6,
+    max: isBackup ? 6 : 6,
     idleTimeoutMillis: 8000,
     connectionTimeoutMillis: isBackup ? 12000 : PRIMARY_TIMEOUT_MS,
     query_timeout: isBackup ? 15000 : PRIMARY_TIMEOUT_MS,
