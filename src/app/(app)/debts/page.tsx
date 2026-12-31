@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useEffect,useState } from "react";
 import { ArrowRight,CheckCircle2,Clock,MessageCircle,RefreshCcw,Search,Wallet } from "lucide-react";
-import { api,fmtDate, money,openWhatsApp } from "@/lib/client";
+import { api,fmtDate, money,openWhatsApp,invalidateCache } from "@/lib/client";
 import { creditReminder,validSettlement,type CreditRow,groupCreditRows } from "@/lib/credit-contract";
 
 type Group=ReturnType<typeof groupCreditRows>[number];
@@ -23,6 +23,7 @@ export default function DebtsPage(){
     setBusy(true);setError("");
     try{
       const r=await api<Receipt>("/api/debts",{method:"POST",body:JSON.stringify({action:"approve",paymentId:p.id,expectedAmount:p.amount,firstAmount:p.firstAmount})});
+      invalidateCache("/api/rentals");invalidateCache("/api/admin-data");
       if(r.message)setReceipt(r);await load();
     }catch(e:any){setError(e.message);await load()}finally{setBusy(false)}
   }
@@ -32,6 +33,7 @@ export default function DebtsPage(){
     setBusy(true);setError("");
     try{
       const r=await api<Receipt>("/api/debts",{method:"POST",body:JSON.stringify({action:"settle",paymentId:selected.id,expectedAmount:selected.amount,amount:Number(input)})});
+      invalidateCache("/api/rentals");invalidateCache("/api/admin-data");
       setReceipt(r);setSelected(null);setInput("");await load();
     }catch(e:any){setError(e.message);setSelected(null);await load()}finally{setBusy(false)}
   }

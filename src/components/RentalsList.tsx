@@ -5,12 +5,12 @@ import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { Check, Copy, ExternalLink, KeyRound, Loader2, Lock, MessageCircle, Pencil, ReceiptText, RotateCcw, Search, ShieldAlert, Trash2, Undo2, X } from "lucide-react";
 import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, openWhatsApp, openSubscriptionWhatsApp, daysLeft, type Me } from "@/lib/client";
-import { CREDIT_PAID_PREFIX } from "@/lib/credit-contract";
+import { latestPurchase, isRenewalRental, canSendRenewal, renewalText } from "@/lib/renewal-delivery";
 import { isAdminRole } from "@/lib/roles";
 import { Badge, CopyBtn, Empty, Modal, PlatformLogo, ReceiptButton, Spinner, paymentBadge, rentalBadge } from "@/components/ui";
 
 function pendingBankReview(rows:any[]) {
-  const latest=rows.filter(p=>!p.isCredit||!p.transactionRef?.startsWith(CREDIT_PAID_PREFIX)).reduce((a,p)=>!a||p.id>a.id?p:a,null as any);
+  const latest=latestPurchase(rows);
   return Boolean(latest&&!latest.isCredit&&latest.status==="PENDING");
 }
 
@@ -29,6 +29,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
   const [category, setCategory] = useState("ALL");
   const [status, setStatus] = useState(""); const [payStatus, setPayStatus] = useState(""); const [q, setQ] = useState("");
   const [rejecting, setRejecting] = useState<any>(null); const [reason, setReason] = useState(""); const [busy, setBusy] = useState(false); const [msg, setMsg] = useState("");
+  const [renewalSending,setRenewalSending]=useState<number|null>(null);
   const [credRental, setCredRental] = useState<any>(null); const [credData, setCredData] = useState<any>(null); const [credBusy, setCredBusy] = useState(false); const [credErr, setCredErr] = useState("");
   const [replaceTarget, setReplaceTarget] = useState<any>(null);
   const [replaceReason, setReplaceReason] = useState("توقف الحساب / مشاكل دخول أو إغلاق");
@@ -101,6 +102,14 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
     setDeleteErr("");
   }
 
+  async function sendRenewal(r:any) {
+    if(renewalSending!==null||!canSendRenewal(r))return;
+    setRenewalSending(r.id);setMsg("");
+    try{await openSubscriptionWhatsApp(Number(r.id),r.customerPhone,renewalText(r),true,true);}
+    catch(e:any){setMsg("⚠️ "+(e.message||"تعذر تجهيز رسالة التجديد"));}
+    finally{setRenewalSending(null);}
+  }
+
   async function openCreds(r: any) {
     setCredRental(r); setCredData(null); setCredErr(""); setCredBusy(true);
     try { const d = await api(`/api/sales/credentials?rentalId=${r.id}`); setCredData(d); }
@@ -141,7 +150,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
     }
   }, [mode, status, payStatus]);
 
-  useEffect(() => { fetchMe().then((u) => { if (u) setMe(u); }); void load(false); }, [load]);
+  useEffect(() => { fetchMe().then((u) => { if (u) setMe(u); }); void load(true); }, [load]);
   useAutoRefresh(() => load(true), 25000);
 
   async function act(body: any, okMsg: string) {
@@ -267,6 +276,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
         <div className="space-y-3">
           {filtered.map((r) => {
             const isOneTime = Boolean(r.isLifetime || r.status === "COMPLETED" || r.accountDeliveryKind === "LICENSE_KEY");
+            const renewal=isRenewalRental(r), renewalReady=canSendRenewal(r);
             return (
               <article key={r.id} className="card p-4">
                 <div className="flex flex-wrap items-start gap-3">
@@ -275,7 +285,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-black text-white">{r.customerName}</span>
                       <span className="text-xs font-bold text-slate-400" dir="ltr">{r.customerPhone}</span>
-                      <Badge tone={r.rentalType === "RENEWAL" ? "blue" : "gold"}>{r.rentalType === "RENEWAL" ? "تجديد" : "بيع جديد"}</Badge>
+                      <Badge tone={renewal ? "blue" : "gold"}>{renewal ? "تجديد" : "بيع جديد"}</Badge>
                       {isOneTime && <Badge tone="blue">✨ بيع مباشر بدون مدة</Badge>}
                       {!r.accountType && <Badge tone="amber">عند الطلب</Badge>}
                       {r.activationStatus === "PENDING" && <Badge tone="amber">⏳ بانتظار التفعيل</Badge>}
@@ -324,6 +334,13 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     </div>
                   ))}
                 </div>
+
+                {renewalReady&&<div className="mt-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-3">
+                  <div className="flex items-center gap-2 text-sm font-black text-emerald-300"><Check size={17}/> تم تجديد الاشتراك بنجاح</div>
+                  <button type="button" disabled={renewalSending!==null} onClick={()=>void sendRenewal(r)} className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-4 py-3 font-extrabold text-white hover:bg-[#178a45] disabled:opacity-60">
+                    {renewalSending===r.id?<Loader2 size={18} className="animate-spin"/>:<MessageCircle size={18}/>} إرسال رسالة التجديد عبر واتساب
+                  </button>
+                </div>}
 
                 <div className="mt-3 flex flex-wrap gap-2">
                   {!r.payments.some((p:any)=>p.creditNeedsApproval) && !pendingBankReview(r.payments) && (r.payments.some((p: any) => p.status === "CONFIRMED" || (p.isCredit && p.status==="PENDING" && !p.firstInstallment)) || r.activationStatus === "ACTIVATED") && (
@@ -468,10 +485,10 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 ))}
               </>
             )}
-            <button type="button" onClick={() => void openSubscriptionWhatsApp(Number(credRental?.id), credData.customerPhone, credData.whatsappMessage, credRental?.rentalType === "RENEWAL")} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
-              <MessageCircle size={18} /> إرسال للعميل عبر واتساب
+            <button type="button" onClick={() => void openSubscriptionWhatsApp(Number(credRental?.id), credData.customerPhone, isRenewalRental(credRental)?renewalText(credRental):credData.whatsappMessage, isRenewalRental(credRental), isRenewalRental(credRental))} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
+              <MessageCircle size={18} /> {isRenewalRental(credRental)?"إرسال رسالة التجديد عبر واتساب":"إرسال للعميل عبر واتساب"}
             </button>
-            <CopyBtn text={credData.whatsappMessage} label="نسخ رسالة الواتساب كاملة" />
+            <CopyBtn text={isRenewalRental(credRental)?renewalText(credRental):credData.whatsappMessage} label="نسخ رسالة الواتساب كاملة" />
             <p className="text-center text-[11px] text-slate-400">تم تسجيل عرض هذه البيانات في سجل التدقيق. لا تشاركها مع غير العميل.</p>
           </div>
         ) : null}
