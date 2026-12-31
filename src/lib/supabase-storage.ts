@@ -106,16 +106,17 @@ function parseStorageRef(ref: string): { bucket: string; objectPath: string } | 
 
 /**
  * رفع صورة السند مؤقتاً إلى Supabase Storage وإرجاع مرجع مختصر (sb://...)
- * إذا لم تكن متغيرات Supabase Storage مضبوطة بعد، يُرجع البيانات الأصلية كخيار احتياطي آمن.
+ * يُرفض الرفع عند تعذّر التخزين، ولا تُعاد الصورة الأصلية أبداً لحفظها داخل قاعدة البيانات.
  */
 export async function uploadTempReceipt(dataUrl: string, refHint = "receipt"): Promise<string> {
   if (!isSupabaseStorageConfigured()) {
-    console.warn("[Supabase Storage] SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY not set — falling back to inline data URL.");
-    return dataUrl;
+    throw new Error("التخزين المؤقت للسندات غير مهيأ؛ لم تُحفظ الصورة ولن تُحفظ داخل قاعدة البيانات.");
   }
 
   const parsed = parseDataUrlImage(dataUrl);
-  if (!parsed) return dataUrl;
+  if (!parsed || !parsed.buffer.length || !["image/jpeg","image/jpg","image/png","image/webp"].includes(parsed.mimeType)) {
+    throw new Error("صورة السند غير صالحة؛ أعد رفعها بصيغة JPEG أو PNG أو WebP.");
+  }
 
   const { url, key, bucket } = getConfig();
   await ensureReceiptsBucket();

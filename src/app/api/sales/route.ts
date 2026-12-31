@@ -15,7 +15,7 @@ import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
 import { normalizeDeliveryMode, lifetimeEndDate, type DeliveryMode } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
 import { buildWhatsAppMessage } from "@/lib/whatsapp";
-import { uploadTempReceipt, deleteReceiptFromStorage } from "@/lib/supabase-storage";
+import { uploadTempReceipt, deleteReceiptFromStorage, isStorageRef, isSupabaseStorageConfigured, parseDataUrlImage } from "@/lib/supabase-storage";
 import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
 
 export const dynamic = "force-dynamic";
@@ -167,6 +167,9 @@ async function postImpl(req: Request) {
       if (!paymentMethodId || !transactionRef) return jsonError("يجب اختيار البنك وإدخال رقم العملية لإتمام العملية");
       if (!receipt || !receipt.startsWith("data:image")) return jsonError("إرفاق صورة السند إلزامي — صوّر السند أو ارفعه من الألبوم");
       if (receipt.length > 2_200_000) return jsonError("صورة السند كبيرة جداً، أعد تصويرها");
+      if (!isSupabaseStorageConfigured()) return jsonError("تخزين السندات غير متاح؛ لم تُحفظ العملية أو الصورة داخل قاعدة البيانات",503);
+      const parsedReceipt=parseDataUrlImage(receipt);
+      if (!parsedReceipt || !parsedReceipt.buffer.length || !["image/jpeg","image/jpg","image/png","image/webp"].includes(parsedReceipt.mimeType))return jsonError("صورة السند غير صالحة، أعد رفعها");
 
       const dupRef = await db.select({ id: payments.id }).from(payments)
         .where(and(eq(payments.paymentMethodId, paymentMethodId), eq(payments.transactionRef, transactionRef))).limit(1);
@@ -180,7 +183,9 @@ async function postImpl(req: Request) {
     async function getStoredReceiptRef(): Promise<string | null> {
       if (!receipt || paymentType === "WALLET") return null;
       if (storedReceiptRef) return storedReceiptRef;
-      storedReceiptRef = await uploadTempReceipt(receipt, transactionRef);
+      const uploaded = await uploadTempReceipt(receipt, transactionRef);
+      if(!isStorageRef(uploaded))throw new Error("تعذر رفع السند إلى التخزين المؤقت؛ لن تُحفظ الصورة داخل قاعدة البيانات.");
+      storedReceiptRef = uploaded;
       return storedReceiptRef;
     }
 

@@ -16,7 +16,7 @@ import { refundToWallet } from "@/lib/wallet";
 import { isAdminRole } from "@/lib/roles";
 import { buildWhatsAppMessage, buildReplacementMessage } from "@/lib/whatsapp";
 import { deleteReceiptFromStorage, downloadReceiptFromStorage, isStorageRef } from "@/lib/supabase-storage";
-import { archivePaymentReceiptToTelegram, TELEGRAM_ARCHIVED_MARKER } from "@/lib/telegram";
+import { archivePaymentReceiptToTelegram, retryConfirmedReceiptArchives, TELEGRAM_ARCHIVED_MARKER } from "@/lib/telegram";
 import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
 
 export const dynamic = "force-dynamic";
@@ -907,8 +907,9 @@ async function postImpl(req: Request) {
     // ---------- Run daily job manually ----------
     if (action === "runDailyJob") {
       const result = await runDailyJob({ sendAlerts: true });
+      const receiptsArchived=isAdminRole(user.role)?await withSmartCardLock(()=>retryConfirmedReceiptArchives()).catch(()=>0):0;
       await audit(user, "DAILY_JOB", "system", null, `تشغيل المهمة اليومية: انتهى ${result.endedCount}، تنبيهات ${result.alertsSent}`);
-      return Response.json({ ok: true, ...result });
+      return Response.json({ ok: true, ...result,receiptsArchived });
     }
 
     // ---------- Send expiry warning now for a rental (creates log + returns wa message) ----------

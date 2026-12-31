@@ -1,3 +1,5 @@
+import { after } from "next/server";
+import { withSmartCardLock } from "@/lib/smart-card-guard";
 import { creditNeedsApproval, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { accounts, rentals, payments, customers, platforms, users, auditLogs, whatsappLogs, settings, paymentMethods, walletBalances } from "@/db/schema";
@@ -6,9 +8,19 @@ import { requireAdmin, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { runDailyJob } from "@/lib/engine";
 import { getLastTelegramBackupAt } from "@/lib/backup";
-import { resolveTelegramArchiveConfig } from "@/lib/telegram";
+import { resolveTelegramArchiveConfig, retryConfirmedReceiptArchives } from "@/lib/telegram";
 
 export const dynamic = "force-dynamic";
+let lastReceiptArchiveRetryAt = 0;
+function scheduleArchiveRetry() {
+  if(Date.now()-lastReceiptArchiveRetryAt < 30*60_000)return;
+  lastReceiptArchiveRetryAt=Date.now();
+  // Retry in the background when an administrator opens the dashboard, not on customer visits.
+  after(async()=>{
+    try{await withSmartCardLock(()=>retryConfirmedReceiptArchives(3));}
+    catch{lastReceiptArchiveRetryAt=0;}
+  });
+}
 
 export async function GET(req: Request) {
   try {
@@ -42,6 +54,7 @@ export async function GET(req: Request) {
     }
 
     if (view === "dashboard") {
+      scheduleArchiveRetry();
       const [job, accs, allRentals, pays, [custCountRow], allUsers, creditSalesRows] = await Promise.all([
         runDailyJob({ sendAlerts: false }),
         db.select({

@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { customers, paymentMethods, payments, platforms, rentals, settings } from "@/db/schema";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, like, or, lt, asc, isNull } from "drizzle-orm";
 import {
   deleteReceiptFromStorage,
   downloadReceiptFromStorage,
@@ -214,13 +214,15 @@ export async function archivePaymentReceiptToTelegram(
   const [pay] = await db.select().from(payments).where(eq(payments.id, paymentId)).limit(1);
   if (!pay) return { ok: false, archived: false, skipped: true, error: "Payment not found" };
 
+  if(pay.status!=="CONFIRMED")return {ok:false,archived:false,skipped:true,error:"Payment not confirmed"};
   const ref = pay.receiptImageData;
   if (!ref || ref === TELEGRAM_ARCHIVED_MARKER) {
     return { ok: true, archived: false, skipped: true };
   }
 
-  if (!isTelegramArchiveConfigured()) {
-    console.warn("[Telegram Archive] TELEGRAM_BOT_TOKEN or TELEGRAM_ARCHIVE_CHAT_ID not configured — skipping archive.");
+  // Archive channel may live in the system settings, not necessarily in environment variables.
+  const config = await resolveTelegramArchiveConfig();
+  if (!config.token || !config.archiveChatId) {
     return { ok: false, archived: false, skipped: true, error: "Telegram not configured" };
   }
 
@@ -280,16 +282,41 @@ export async function archivePaymentReceiptToTelegram(
     return { ok: false, archived: false, error: sent.error };
   }
 
-  // حذف الصورة فوراً من Supabase Storage بعد نجاح الإرسال لتيليجرام
-  if (fromStorage) {
-    await deleteReceiptFromStorage(ref);
+  // Mark only after Telegram confirms receipt; keep a short storage-cleanup reference,
+  // never the image. If cleanup fails, it can be retried without sending the photo again.
+  const cleanupKey = "receipt_archive_cleanup_" + pay.id;
+  await db.transaction(async tx => {
+    if (fromStorage) {
+      await tx.insert(settings).values({key:cleanupKey,value:ref,updatedAt:new Date()})
+        .onConflictDoUpdate({target:settings.key,set:{value:ref,updatedAt:new Date()}}).returning({id:settings.id});
+    }
+    await tx.update(payments).set({receiptImageData:TELEGRAM_ARCHIVED_MARKER})
+      .where(and(eq(payments.id,pay.id),eq(payments.receiptImageData,ref)));
+  });
+  if (fromStorage && await deleteReceiptFromStorage(ref)) {
+    await db.delete(settings).where(eq(settings.key,cleanupKey));
   }
-
-  // تحديث حقل السند في القاعدة بعلامة الأرشفة لإبقاء المساحة فارغة ونظيفة (مع إبقاء receiptHash لكشف التكرار)
-  await db
-    .update(payments)
-    .set({ receiptImageData: TELEGRAM_ARCHIVED_MARKER })
-    .where(eq(payments.id, pay.id));
-
   return { ok: true, archived: true };
+}
+
+/** Retry only confirmed, older receipts in the existing archive channel. */
+export async function retryConfirmedReceiptArchives(limit=5): Promise<number> {
+  const config=await resolveTelegramArchiveConfig();
+  if(!config.token||!config.archiveChatId)return 0;
+  const cleanup=await db.select({key:settings.key,value:settings.value}).from(settings)
+    .where(like(settings.key,"receipt_archive_cleanup_%")).limit(limit);
+  for(const c of cleanup) {
+    if(c.key.startsWith("receipt_archive_cleanup_")&&isStorageRef(c.value)&&await deleteReceiptFromStorage(c.value))await db.delete(settings).where(eq(settings.key,c.key));
+  }
+  const cutoff=new Date(Date.now()-60_000);
+  const rows=await db.select({id:payments.id}).from(payments)
+    .where(and(eq(payments.status,"CONFIRMED"),or(lt(payments.reviewedAt,cutoff),and(isNull(payments.reviewedAt),lt(payments.createdAt,cutoff))),
+      or(like(payments.receiptImageData,"sb://%"),like(payments.receiptImageData,"data:image/%"))))
+    .orderBy(asc(payments.id)).limit(limit);
+  let archived=0;
+  for(const p of rows) {
+    try{const r=await archivePaymentReceiptToTelegram(p.id);if(r.archived)archived++;}
+    catch{console.warn("[Telegram Archive] Will retry confirmed receipt",p.id);}
+  }
+  return archived;
 }
