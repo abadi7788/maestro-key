@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardAllowed, projectCard, smartCardMessage } from "../src/lib/smart-card-contract";
+import { cardAllowed, projectCard, smartCardMessage, sameRenewalFromAudit } from "../src/lib/smart-card-contract";
 import { readFileSync } from "node:fs";
 const now=Date.now();
 const r={id:4,durationDays:30,isLifetime:false,endDate:new Date(now+86400000),status:"ACTIVE",deletedAt:null,refundedAt:null,activationStatus:"NOT_REQUIRED"};
@@ -34,10 +34,27 @@ test("new and renewal messages never include credentials or administration link"
  for(const renewal of [false,true]){
   const msg=smartCardMessage(card,"https://card.example.test/#opaque",r.endDate,renewal);
   for(const secret of [d.password,d.pin,d.licenseKey,d.adminOtpLink,"walletBalance"])assert(!msg.includes(secret),secret);
-  assert(msg.includes("https://card.example.test/#opaque"));assert(msg.includes(d.email));
+  assert(msg.includes("https://card.example.test/#opaque"));assert.equal(msg.includes(d.email),!renewal);
   assert(!msg.includes("رمز البطاقة"));
   if(renewal)assert(msg.includes("تجديد"));
  }
+});
+test("renewal uses the short store template and only verified same credentials",()=>{
+ const expiry=new Date("2027-01-28T12:00:00+03:00");
+ const card=projectCard(r,{...d,accountType:"FULL"});
+ const link="https://card.example.test/renew/#opaque";
+ const same=smartCardMessage(card,link,expiry,true,true);
+ assert.equal(same,["مرحباً عميل وهمي ✅","تم تجديد اشتراك Netflix بنجاح حتى ٢٨ يناير ٢٠٢٧.","نفس بيانات الدخول السابقة تعمل بدون تغيير.","متجر مايسترو كي 🔑","","🔗 بطاقة اشتراكك:",link].join("\n"));
+ const moved=smartCardMessage(card,link,expiry,true,false);
+ assert(!moved.includes("نفس بيانات الدخول السابقة"));
+ assert(moved.includes("بطاقة الاشتراك المحدثة"));
+ assert(moved.includes(link));
+ const paid=new Date("2027-01-01T00:00:00Z"), after=new Date(paid.getTime()+1000);
+ assert(sameRenewalFromAudit(true,true,paid,{action:"RENEWAL_SAME",createdAt:after}));
+ for(const action of ["RENEWAL_MOVED","ACCOUNT_UPDATED","PASSWORD_CHANGED"])assert(!sameRenewalFromAudit(true,true,paid,{action,createdAt:after}));
+ assert(!sameRenewalFromAudit(true,false,paid,{action:"RENEWAL_SAME",createdAt:after}));
+ assert(!sameRenewalFromAudit(true,true,paid,{action:"RENEWAL_SAME",createdAt:new Date(paid.getTime()-1)}));
+ assert(!sameRenewalFromAudit(true,true,paid,null));
 });
 test("WhatsApp activation keeps the store style and clear delivery type without sensitive fields",()=>{
  const expiry=new Date("2027-03-31T12:00:00+03:00");

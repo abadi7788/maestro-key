@@ -38,10 +38,27 @@ export function projectCard(r: RentalForCard, delivery: Delivery, needsCode = fa
   }
   return b;
 }
-export function smartCardMessage(card: ReturnType<typeof projectCard>, url: string, expiresAt: Date | null, renewal = false) {
+// Only announce unchanged login details when the stored renewal action confirms
+// the same account/profile and the password snapshot still matches.
+export function sameRenewalFromAudit(isExtension:boolean,passwordSame:boolean,purchasedAt:Date|null|undefined,event?:{action:string;createdAt:Date|string}|null) {
+  return Boolean(isExtension&&passwordSame&&purchasedAt&&event?.action==="RENEWAL_SAME"&&new Date(event.createdAt).getTime()>=purchasedAt.getTime());
+}
+export function smartCardMessage(card: ReturnType<typeof projectCard>, url: string, expiresAt: Date | null, renewal = false, sameAccountRenewal=false) {
   const date = expiresAt ? new Intl.DateTimeFormat("ar-YE", {
     day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Aden", numberingSystem: "arab", calendar: "gregory",
   }).format(expiresAt) : "مدى الحياة";
+  if(renewal) {
+    const expiry=expiresAt?" حتى "+date+".":" بصلاحية مدى الحياة.";
+    return [
+      "مرحباً "+card.customer+" ✅",
+      "تم تجديد اشتراك "+card.service+" بنجاح"+expiry,
+      sameAccountRenewal?"نفس بيانات الدخول السابقة تعمل بدون تغيير.":"بيانات الدخول متاحة في بطاقة الاشتراك المحدثة.",
+      "متجر مايسترو كي 🔑",
+      "",
+      "🔗 بطاقة اشتراكك:",
+      url,
+    ].join("\n");
+  }
   const duration = Number(card.durationDays).toLocaleString("ar-YE", { numberingSystem: "arab", useGrouping: false });
   const typeLine = card.kind === "FULL" ? "👤 حساب كامل خاص"
     : card.kind === "PROFILE" ? (card.profile ? "👤 البروفايل: " + card.profile : "👤 اشتراك بروفايل")
@@ -51,7 +68,7 @@ export function smartCardMessage(card: ReturnType<typeof projectCard>, url: stri
     : card.kind === "MANUAL" ? "👤 تسليم خاص" : "";
   const intro = [
     "مرحباً " + card.customer + " 🎉",
-    "تم " + (renewal ? "تجديد" : "تفعيل") + " اشتراك " + card.service + " بنجاح من متجر مايسترو كي 🔑",
+    "تم تفعيل اشتراك " + card.service + " بنجاح من متجر مايسترو كي 🔑",
   ];
   const details = [
     card.email ? "📧 الإيميل: " + card.email : "",

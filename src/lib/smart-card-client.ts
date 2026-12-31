@@ -16,7 +16,7 @@ export function smartCardEnabled(): boolean { return process.env.SMART_CARD_ENAB
 export function smartCardConfigured(): boolean {
   try { return Boolean(config()); } catch { return false; }
 }
-export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscriptionId:string; version:number; card?:ReturnType<typeof projectCard>; expiresAt?:number|null; serviceImage?:string|null},renewal=false) {
+export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscriptionId:string; version:number; card?:ReturnType<typeof projectCard>; expiresAt?:number|null; serviceImage?:string|null},renewal=false,sameAccountRenewal=false) {
   const c=config();
   if(!c) throw new Error("البطاقة غير مفعلة");
   const response=await fetch(new URL("/api/sync",c.url),{
@@ -29,5 +29,5 @@ export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscri
   if(payload.action==="revoke")return {ok:true as const};
   if(!payload.card||!data.token||!/^[A-Za-z0-9_-]{43}$/.test(data.token))throw new Error("نتيجة البطاقة غير صالحة");
   const link=new URL(renewal?"/renew/":"/card/",publicCardUrl);link.hash=data.token;
-  return {ok:true as const,link:link.href,message:smartCardMessage(payload.card,link.href,payload.expiresAt?new Date(payload.expiresAt):null,renewal)};
+  return {ok:true as const,link:link.href,message:smartCardMessage(payload.card,link.href,payload.expiresAt?new Date(payload.expiresAt):null,renewal,sameAccountRenewal)};
 }

@@ -28,5 +28,5 @@ export function canSendRenewal(r:RenewalRental,now=Date.now()){
 }
 export function renewalText(r:RenewalRental){
   const expiry=r.isLifetime?"مدى الحياة":new Intl.DateTimeFormat("ar-YE",{day:"numeric",month:"long",year:"numeric",timeZone:"Asia/Aden",numberingSystem:"arab",calendar:"gregory"}).format(new Date(r.endDate||""));
-  return ["مرحباً "+(r.customerName||"")+" 🎉","تم تجديد اشتراك "+(r.platformName||"")+" بنجاح من متجر مايسترو كي 🔑","⏳ صالح حتى: "+expiry,"شكراً لتعاملك معنا ❤️"].join("\n");
+  return ["مرحباً "+(r.customerName||"")+" ✅","تم تجديد اشتراك "+(r.platformName||"")+" بنجاح"+(r.isLifetime?" بصلاحية مدى الحياة.":" حتى "+expiry+"."),"متجر مايسترو كي 🔑"].join("\n");
 }
