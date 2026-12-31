@@ -102,22 +102,24 @@ export default function CustomersPage() {
                   </button>
                   <button onClick={() => openEdit(c)} title="تعديل بيانات العميل" className="mr-1 rounded-lg bg-white/[.06] p-2 text-slate-200 transition hover:bg-[#eaf3ff] hover:text-[#174ea6]"><Pencil size={16} /></button>
                   <button onClick={async () => {
-                    if (!confirm(`حذف العميل ${c.name}؟`)) return;
-                    const snapshot = rows ? [...rows] : null;
-                    const next = (rows || []).filter((x) => x.id !== c.id);
-                    setRows(next);
-                    setCached(CUSTOMERS_URL, { customers: next });
+                    if (c.rentals?.length) {
+                      alert("هذا العميل مرتبط باشتراكات. احذف الاشتراكات المراد حذفها من صفحة الاشتراكات أولاً؛ السجلات لا تُحذف تلقائياً.");
+                      return;
+                    }
+                    if (!confirm(`حذف العميل ${c.name} نهائياً؟`)) return;
+                    setBusy(true);
                     try {
                       await api("/api/manage", { method: "POST", body: JSON.stringify({ action: "deleteCustomer", id: c.id }) });
-                      invalidateCache("/api/admin-data?view=dashboard");
+                      setRows((prev) => prev?.filter((x) => x.id !== c.id) ?? null);
+                      invalidateCache("/api/admin-data");
+                      void load(true);
                     } catch (e: any) {
-                      if (snapshot) {
-                        setRows(snapshot);
-                        setCached(CUSTOMERS_URL, { customers: snapshot });
-                      }
-                      alert(e.message);
+                      alert(e.message || "تعذر حذف العميل");
+                      void load(true);
+                    } finally {
+                      setBusy(false);
                     }
-                  }} title="حذف العميل" className="rounded-lg bg-red-500/15 p-2 text-red-300"><Trash2 size={16} /></button>
+                  }} disabled={busy} title="حذف العميل" className="rounded-lg bg-red-500/15 p-2 text-red-300"><Trash2 size={16} /></button>
                   <button onClick={() => setOpen(isOpen ? null : c.id)} className="rounded-lg p-2 text-slate-400"><ChevronDown size={19} className={`transition ${isOpen ? "rotate-180" : ""}`} /></button>
                 </div>
                 {isOpen && (

@@ -721,7 +721,7 @@ export async function restoreBackupPayload(raw: any): Promise<{
         previousRentalStatus: pick(row, "previousRentalStatus", "previous_rental_status") || null,
         createdBy: oldCreatedBy ? userIdMap.get(Number(oldCreatedBy)) ?? null : null,
         createdAt: toDateOrNow(pick(row, "createdAt", "created_at")),
-      });
+      }).returning({ id: payments.id });
       existingPayKeys.add(key);
       inserted.payments++;
     }
@@ -764,7 +764,7 @@ export async function restoreBackupPayload(raw: any): Promise<{
       note: row.note || null,
       createdBy: oldCb ? userIdMap.get(Number(oldCb)) ?? null : null,
       createdAt: toDateOrNow(pick(row, "createdAt", "created_at")),
-    });
+    }).returning({ id: walletTransactions.id });
     inserted.walletTransactions++;
   }
 

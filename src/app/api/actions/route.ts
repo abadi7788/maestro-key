@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings } from "@/db/schema";
+import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings, walletTransactions, auditLogs } from "@/db/schema";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
@@ -406,46 +406,72 @@ export async function POST(req: Request) {
     if (action === "hardDeleteRental") {
       if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
       const rentalId = Number(b.rentalId);
+      if (!Number.isSafeInteger(rentalId) || rentalId <= 0) return jsonError("رقم الاشتراك غير صالح", 400);
 
-      const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
-      if (!rental) return jsonError("الاشتراك غير موجود", 404);
+      const result = await db.transaction(async (tx) => {
+        const [rental] = await tx.select().from(rentals).where(eq(rentals.id, rentalId)).for("update");
+        if (!rental) return null;
 
-      // تحرير البروفايل إن كان مرتبطاً
-      if (rental.profileId) {
-        await db.update(profiles).set({
-          isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null
-        }).where(eq(profiles.id, rental.profileId));
-      }
+        // Capture the receipt refs before deletion, but do not delete objects before the database commits.
+        const linkedPays = await tx.select({ id: payments.id, amount: payments.amount, status: payments.status, receiptImageData: payments.receiptImageData }).from(payments).where(eq(payments.rentalId, rentalId));
 
-      // تحرير الحساب إن كان مرتبطاً
-      if (rental.accountId) {
-        const [acc] = await db.select().from(accounts).where(eq(accounts.id, rental.accountId)).limit(1);
-        if (acc) {
-          if (acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY") {
-            const { sql } = await import("drizzle-orm");
-            await db.update(accounts)
-              .set({ usedCount: sql`GREATEST(${accounts.usedCount} - 1, 0)`, status: "AVAILABLE", updatedAt: now })
-              .where(eq(accounts.id, acc.id));
-          } else if (acc.type === "FULL") {
-            await db.update(accounts).set({ status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, acc.id));
+        // Keep the complete wallet ledger and leave balances untouched. The FK is nullable;
+        // clear only the link to the deleted rental and record the original rent ID in the audit log.
+        const detached = await tx.update(walletTransactions).set({ rentalId: null })
+          .where(eq(walletTransactions.rentalId, rentalId)).returning({ id: walletTransactions.id });
+        await tx.delete(payments).where(eq(payments.rentalId, rentalId));
+        await tx.delete(whatsappLogs).where(eq(whatsappLogs.rentalId, rentalId));
+        await tx.delete(rentals).where(eq(rentals.id, rentalId));
+
+        // Do not release a profile already attached to a different subscription.
+        if (rental.profileId) {
+          const [profile] = await tx.select().from(profiles).where(eq(profiles.id, rental.profileId)).for("update");
+          const [anotherRental] = await tx.select({ id: rentals.id }).from(rentals).where(
+            and(eq(rentals.profileId, rental.profileId), inArray(rentals.status, ["ACTIVE", "ENDED"]))
+          ).limit(1);
+          if (profile && !anotherRental && (profile.currentRentalId == null || profile.currentRentalId === rentalId)) {
+            await tx.update(profiles).set({
+              isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null,
+              customerName: null, endDate: null,
+            }).where(eq(profiles.id, rental.profileId));
           }
-          await refreshAccountStatus(acc.id);
         }
+
+        if (rental.accountId) {
+          const [acc] = await tx.select().from(accounts).where(eq(accounts.id, rental.accountId)).for("update");
+          if (acc) {
+            if ((acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY") &&
+                !["REFUNDED", "REJECTED"].includes(rental.status) && linkedPays.length > 0) {
+              // Reject/refund paths may have already returned the usage; don't decrement twice.
+              await tx.update(accounts)
+                .set({ usedCount: sql`GREATEST(${accounts.usedCount} - 1, 0)`, updatedAt: now })
+                .where(eq(accounts.id, acc.id));
+            }
+            await refreshAccountStatus(acc.id, tx);
+          }
+        }
+
+        // The audit entry is part of the same transaction: preserve the link from ledger rows
+        // to the deleted operation, without changing amounts, history, or balances.
+        await tx.insert(auditLogs).values({
+          userId: user.id, username: user.username, action: "RENTAL_HARD_DELETED",
+          entityType: "rentals", entityId: rentalId,
+          details: `تم حذف الاشتراك #${rentalId} — السندات المحذوفة: ${linkedPays.map((p) => `#${p.id} (${p.amount}، ${p.status})`).join(", ") || "لا توجد"} — حركات المحفظة المحفوظة: ${detached.map((r) => r.id).join(", ") || "لا توجد"}`,
+        }).returning({ id: auditLogs.id });
+        return { linkedPays };
+      });
+      if (!result) return jsonError("الاشتراك غير موجود أو حُذف مسبقاً", 404);
+
+      // Clean up temporary receipt objects only after all database changes succeeded.
+      const refs = new Set(result.linkedPays.map((p) => p.receiptImageData).filter(isStorageRef));
+      for (const ref of refs) {
+        if (!ref) continue;
+        // Another payment may refer to the same object; preserve it if so.
+        const [stillUsed] = await db.select({ id: payments.id }).from(payments).where(eq(payments.receiptImageData, ref)).limit(1).catch(() => [{ id: -1 }]);
+        if (!stillUsed) await deleteReceiptFromStorage(ref);
       }
 
-      // حذف الصور المؤقتة من Supabase Storage إن وجدت ثم حذف السجلات المرتبطة نهائياً
-      const linkedPays = await db.select({ receiptImageData: payments.receiptImageData }).from(payments).where(eq(payments.rentalId, rentalId));
-      for (const lp of linkedPays) {
-        if (isStorageRef(lp.receiptImageData)) {
-          await deleteReceiptFromStorage(lp.receiptImageData);
-        }
-      }
-      await db.delete(payments).where(eq(payments.rentalId, rentalId));
-      await db.delete(whatsappLogs).where(eq(whatsappLogs.rentalId, rentalId));
-      await db.delete(rentals).where(eq(rentals.id, rentalId));
-
-      await audit(user, "RENTAL_HARD_DELETED", "rentals", rentalId, `تم حذف الاشتراك #${rentalId} نهائياً من قاعدة البيانات`);
-      return Response.json({ ok: true, message: "تم حذف الاشتراك وسجلاته نهائياً من قاعدة البيانات" });
+      return Response.json({ ok: true, message: "تم حذف الاشتراك مع الحفاظ على حركات المحفظة والأرصدة" });
     }
 
     // ---------- Free a profile (admin removed customer manually on platform) ----------

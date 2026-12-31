@@ -263,7 +263,7 @@ export async function POST(req: Request) {
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 
         createdBy: user.id,
-      });
+      }).returning({ id: payments.id });
 
       await processWalletDeduction(rental.id, `تسليم يدوي: ${platform.name}`);
 
@@ -334,7 +334,7 @@ export async function POST(req: Request) {
         isCredit: paymentType === "CREDIT",
         durationDays: days, 
         createdBy: user.id,
-      });
+      }).returning({ id: payments.id });
 
       await processWalletDeduction(rental.id, `طلب اشتراك: ${platform.name}`);
 
@@ -572,7 +572,7 @@ export async function POST(req: Request) {
             previousEndDate: renewable.endDate,
             previousRentalStatus: renewable.status,
             createdBy: user.id,
-          });
+          }).returning({ id: payments.id });
 
           await processWalletDeduction(renewable.id, `تجديد بنقل اشتراك: ${platform.name}`);
           await refreshAccountStatus(newAcc.id);
@@ -690,7 +690,7 @@ export async function POST(req: Request) {
             previousEndDate: renewable.endDate, 
             previousRentalStatus: renewable.status, 
             createdBy: user.id,
-          });
+          }).returning({ id: payments.id });
 
           await processWalletDeduction(renewable.id, `تجديد اشتراك: ${platform.name}`);
 
@@ -832,7 +832,7 @@ export async function POST(req: Request) {
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 
         createdBy: user.id,
-      });
+      }).returning({ id: payments.id });
 
       await processWalletDeduction(rental.id, `شراء اشتراك: ${platform.name}`);
 

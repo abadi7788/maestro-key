@@ -920,8 +920,8 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
               <div className="flex items-center gap-2 font-black text-sm text-red-300 mb-1">
                 <ShieldAlert size={18} /> تحذير أمني شديد: عملية لا رجعة فيها
               </div>
-              سيتم <b>حذف هذا الاشتراك وسنداته وسجلاته نهائياً من قاعدة البيانات</b>، مع تحرير أي حساب أو بروفايل مرتبط به فوراً في المخزون.
-              يُستخدم هذا الخيار لحذف العمليات التجريبية أو الأخطاء التامة.
+              سيتم <b>حذف هذا الاشتراك وسنداته وسجلات رسائله نهائياً من قاعدة البيانات</b>، مع تحرير المخزون إذا لم يكن مرتبطاً باشتراك آخر.
+              تبقى حركات المحفظة والأرصدة كما هي؛ الحذف ليس استرجاعاً للمبلغ. يُستخدم هذا الخيار لحذف العمليات التجريبية أو الأخطاء التامة.
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[.04] p-3 text-xs text-slate-300">
               العميل: <b className="text-white">{deleteRental.customerName}</b> ({deleteRental.customerPhone})<br />
@@ -952,7 +952,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       setRows(next);
                       setCached(currentUrl, { rentals: next, platforms: platformsList });
                     }
-                    setMsg("✓ تم حذف الاشتراك نهائياً من قاعدة البيانات");
+                    setMsg("✓ تم حذف الاشتراك مع الحفاظ على حركات المحفظة والأرصدة");
                     setDeleteRental(null);
                     invalidateCache("/api/admin-data");
                     invalidateCache("/api/accounts");

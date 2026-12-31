@@ -416,14 +416,14 @@ function parseFirstValuesTuple(restAfterValuesOpenParen: string): {
   return null;
 }
 
-function appendOnConflictDoNothing(sqlText: string): string {
+function appendOnConflictDoNothing(sqlText: string, conflictTarget = ""): string {
   if (/\bon\s+conflict\b/i.test(sqlText)) return sqlText;
   const returningMatch = sqlText.match(/\breturning\b/i);
   if (returningMatch && typeof returningMatch.index === "number") {
     const idx = returningMatch.index;
-    return `${sqlText.slice(0, idx).trimEnd()} ON CONFLICT DO NOTHING ${sqlText.slice(idx)}`;
+    return `${sqlText.slice(0, idx).trimEnd()} ON CONFLICT${conflictTarget} DO NOTHING ${sqlText.slice(idx)}`;
   }
-  return `${sqlText} ON CONFLICT DO NOTHING`;
+  return `${sqlText} ON CONFLICT${conflictTarget} DO NOTHING`;
 }
 
 export function prepareCapturedWrite(
@@ -479,7 +479,7 @@ export function prepareCapturedWrite(
         }
       }
 
-      replicatedSql = appendOnConflictDoNothing(replicatedSql);
+      replicatedSql = appendOnConflictDoNothing(replicatedSql, tableName === "payments" && insertedId !== null ? ' ("id")' : "");
     }
   } else if (kind === "UPDATE") {
     const m = replicatedSql.match(/^update\s+(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?/i);
@@ -1452,6 +1452,7 @@ const FULL_SYNC_TABLES: SyncTableSpec[] = [
       "receipt_image_data",
       "receipt_hash",
       "status",
+      "is_credit",
       "reviewed_by",
       "reviewed_at",
       "rejection_reason",
@@ -1640,11 +1641,9 @@ export async function syncPrimaryToBackupFull(opts?: {
       // 2. تصريف طابور الطوارئ من Neon -> Supabase أولاً قبل المزامنة
       const reconcileRes = await reconcileFailoverWritesToPrimary().catch(() => ({ synced: 0, remaining: -1 }));
 
-      // معرفات عناصر طابور الطوارئ قبل المزامنة — تُعلَّم مُزامنة فقط إذا نجح تصريفها إلى الأساسية (حماية من الفقدان)
-      const preReconcileIdsRes = await backupPool
-        .query(`SELECT id FROM _ha_sync_queue WHERE synced = FALSE`)
-        .catch(() => null);
-      const preReconcileIds = (preReconcileIdsRes?.rows || []).map((r: any) => Number(r.id));
+      if (reconcileRes.remaining !== 0) {
+        throw new Error("طابور الطوارئ لم يكتمل تصريفه؛ أُوقفت المزامنة الكاملة لحماية العمليات المعلقة.");
+      }
 
       // 3. ضمان تطابق المخطط على الطرفين
       const { ensureSchemaOnPool, syncSequencesOnQueryable } = await import("./schema-check");
@@ -1686,20 +1685,8 @@ export async function syncPrimaryToBackupFull(opts?: {
         backupClient.release();
       }
 
-      // بعد نجاح المزامنة: الـ snapshot من الأساسية يحتوي كل عمليات الطابور الدائم → تعليمها SYNCED
-      try {
-        await ensureDualWriteQueueTable(backupPool);
-        await backupPool
-          .query(`UPDATE _ha_dual_write_queue SET status = 'SYNCED', updated_at = NOW() WHERE status = 'PENDING'`)
-          .catch(() => {});
-      } catch {}
-
-      // طابور الطوارئ يُعلَّم مُزامناً فقط إذا نجح تصريفه بالكامل إلى الأساسية — لا فقدان عمليات
-      if (reconcileRes.remaining !== -1 && preReconcileIds.length > 0) {
-        await backupPool
-          .query(`UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE AND id = ANY($1::int[])`, [preReconcileIds])
-          .catch(() => {});
-      }
+      // Do not acknowledge pending queue items merely because an upsert-only
+      // snapshot completed. DELETEs and newer writes require confirmed replay.
 
       // 6. تحقق فعلي من تطابق المحتوى بين القاعدتين (checksum لكل صف — ليس الأعداد فقط)
       let verification: ParitySummary | null = null;
@@ -1733,7 +1720,7 @@ export async function syncPrimaryToBackupFull(opts?: {
         verification = null;
       }
 
-      globalForHa.__maestroBackupNeedsFullSync = false;
+      globalForHa.__maestroBackupNeedsFullSync = verification?.matched !== true;
 
       const durationMs = Date.now() - started;
       console.info(
@@ -1741,7 +1728,7 @@ export async function syncPrimaryToBackupFull(opts?: {
       );
 
       // تنبيه نجاح بعد فشل سابق — إغلاق دائرة التنبيهات
-      if (globalForHa.__maestroHaLastBackupFailureAt || globalForHa.__maestroHaLastFullSyncFailureAt) {
+      if (verification?.matched && (globalForHa.__maestroHaLastBackupFailureAt || globalForHa.__maestroHaLastFullSyncFailureAt)) {
         globalForHa.__maestroHaLastBackupFailureAt = 0;
         globalForHa.__maestroHaLastFullSyncFailureAt = 0;
         triggerHaTelegramAlert("SYNC_RECOVERED", "✅ نجحت المزامنة الكاملة مع القاعدة الاحتياطية (Neon)", [

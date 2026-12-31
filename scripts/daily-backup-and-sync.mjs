@@ -173,6 +173,7 @@ const ENSURE_SCHEMA_STATEMENTS = [
     receipt_image_data TEXT,
     receipt_hash VARCHAR(128),
     status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+    is_credit BOOLEAN NOT NULL DEFAULT FALSE,
     reviewed_by INTEGER REFERENCES users(id),
     reviewed_at TIMESTAMP,
     rejection_reason TEXT,
@@ -461,24 +462,6 @@ const HA_SYNC_QUEUE_DDL = `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )`;
 
-const HA_DUAL_QUEUE_DDL = [
-  `CREATE TABLE IF NOT EXISTS _ha_dual_write_queue (
-    id BIGSERIAL PRIMARY KEY,
-    batch_group VARCHAR(64) NOT NULL,
-    seq_in_batch INTEGER NOT NULL,
-    sql_text TEXT NOT NULL,
-    params_json TEXT NOT NULL DEFAULT '[]',
-    table_name VARCHAR(80),
-    inserted_id INTEGER,
-    attempts INTEGER NOT NULL DEFAULT 0,
-    status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
-    last_error TEXT,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  )`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS _ha_dual_write_queue_dedupe ON _ha_dual_write_queue (batch_group, seq_in_batch)`,
-  `CREATE INDEX IF NOT EXISTS _ha_dual_write_queue_status ON _ha_dual_write_queue (status, id)`,
-];
 
 function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -653,29 +636,6 @@ async function reconcileFailoverQueueToPrimary({ backupUrl, primaryUrl }) {
     try { if (primaryClient) primaryClient.release(); } catch {}
     await backupPool.end().catch(() => {});
     await primaryPool.end().catch(() => {});
-  }
-}
-
-/** تعليم الطوابير بعد نجاح المزامنة الكاملة (snapshot من الأساسية يشمل محتواها) */
-async function markQueuesSyncedAfterSnapshot({ backupUrl, canMarkSyncQueue }) {
-  const pool = buildPgPool(backupUrl);
-  let client = null;
-  let dualMarked = 0;
-  try {
-    client = await pool.connect();
-    for (const sql of HA_DUAL_QUEUE_DDL) await client.query(sql).catch(() => {});
-    const res = await client
-      .query(`UPDATE _ha_dual_write_queue SET status = 'SYNCED', updated_at = NOW() WHERE status = 'PENDING' RETURNING id`)
-      .catch(() => null);
-    dualMarked = res?.rowCount || 0;
-    // طابور الطوارئ يُعلَّم فقط إذا كان قد صُرِّف بالكامل إلى الأساسية — حماية من فقدان عمليات
-    if (canMarkSyncQueue) {
-      await client.query(`UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE`).catch(() => {});
-    }
-    return dualMarked;
-  } finally {
-    try { if (client) client.release(); } catch {}
-    await pool.end().catch(() => {});
   }
 }
 
@@ -859,6 +819,7 @@ async function syncNeonStandby(backupUrl, snapshot) {  const backupPool = buildP
     }
 
     await client.query("BEGIN");
+    await client.query("ALTER TABLE public.payments ADD COLUMN IF NOT EXISTS is_credit BOOLEAN NOT NULL DEFAULT FALSE");
 
     for (const tbl of TABLES_IN_ORDER) {
       const rows = snapshot.tables[tbl.name] || [];
@@ -969,11 +930,12 @@ async function main() {
   const jsonBuffer = Buffer.from(JSON.stringify(snapshot), "utf8");
   const gzBuffer = await gzipAsync(jsonBuffer, { level: 9 });
 
-  await fs.writeFile(latestPath, gzBuffer, { mode: 0o600 });
+  await fs.writeFile(`${latestPath}.tmp`, gzBuffer, { mode: 0o600 });
+  await fs.rename(`${latestPath}.tmp`, latestPath);
   console.log(`  ✓ حُفظت النسخة في ${path.relative(process.cwd(), latestPath)} (${(gzBuffer.length / 1024).toFixed(1)} KB)`);
 
   console.log("\n[4/6] إرسال النسخة الاحتياطية إلى تيليجرام...");
-  await sendBackupToTelegram({
+  const telegramResult = await sendBackupToTelegram({
     buffer: gzBuffer,
     filename: `maestro-key-backup-${today}.json.gz`,
     snapshot,
@@ -983,21 +945,21 @@ async function main() {
     console.log("\n[5/6] مزامنة قاعدة Neon الاحتياطية الواقفة (دمج آمن بترتيب المفاتيح الخارجية — بدون حذف)...");
     let syncOk = false;
     try {
+      if (!queueResult || queueResult.skipped || queueResult.remaining !== 0) {
+        throw new Error("Neon emergency queue was not fully reconciled; standby snapshot synchronization deferred to protect pending writes.");
+      }
       await withRetry(() => syncNeonStandby(backupUrl, snapshot), { attempts: 2, baseDelayMs: 5000 });
       syncOk = true;
 
-      // تعليم الطوابير: الكتابات المزدوجة الدائم أصبح محتواها في الـ snapshot؛
-      // طابور الطوارئ يُعلَّم فقط إذا كان قد صُرِّف بالكامل إلى الأساسية.
-      const canMarkSyncQueue = queueResult != null && queueResult.remaining === 0;
-      const dualMarked = await markQueuesSyncedAfterSnapshot({ backupUrl, canMarkSyncQueue }).catch(() => 0);
-      if (dualMarked > 0) console.log(`  🛡️ [Queue] تم تعليم ${dualMarked} عملية من الطابور الدائم كمُزامنة.`);
-      if (canMarkSyncQueue) console.log(`  🛡️ [Queue] طابور الطوارئ صُرِّف بالكامل وتم تعليمه كمُزامن.`);
+      // Upsert-only snapshots cannot prove DELETEs or operations queued after the
+      // snapshot were replayed. Leave acknowledgement to the durable queue replay.
+
     } catch (neonErr) {
       const msg = neonErr?.message || String(neonErr);
       console.warn(`  ⚠️ تعذر تحديث قاعدة Neon الاحتياطية اليوم: ${msg}`);
       process.exitCode = 1;
       await sendTelegramNotice(
-        `⚠️ <b>تنبيه المزامنة اليومية (Neon Standby)</b>\nتم حفظ نسخة Supabase وإرسالها لتيليجرام وGitHub، لكن تعذر تحديث قاعدة Neon الاحتياطية:\n<code>${msg.slice(0, 300)}</code>`
+        `⚠️ <b>تنبيه المزامنة اليومية (Neon Standby)</b>\nتم حفظ نسخة Supabase محلياً${telegramResult.sent ? " وإرسالها لتيليجرام" : " (لم تُرسل لتيليجرام)"}، ويُحاول GitHub رفعها في خطوة مستقلة. تعذر تحديث قاعدة Neon الاحتياطية:\n<code>${msg.slice(0, 300)}</code>`
       );
     }
 
@@ -1050,6 +1012,7 @@ async function main() {
         );
       } catch (verifyErr) {
         console.warn(`  ⚠️ [VERIFY] تعذر إكمال التحقق: ${verifyErr?.message || verifyErr}`);
+        process.exitCode = 1;
       }
     }
   } else {

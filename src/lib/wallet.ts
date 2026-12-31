@@ -136,7 +136,7 @@ export async function topUpWallet(
       balanceAfter: after,
       note: input.note ?? "شحن محفظة",
       createdBy: input.createdBy,
-    });
+    }).returning({ id: walletTransactions.id });
     await tx.update(users).set({ walletBalance: String(after) }).where(eq(users.id, input.userId));
     return { balanceAfter: after };
   });
@@ -191,7 +191,7 @@ export async function deductFromWallet(
       rentalId: input.rentalId ?? null,
       note: input.note ?? "شراء اشتراك",
       createdBy: input.createdBy,
-    });
+    }).returning({ id: walletTransactions.id });
     await tx.update(users).set({ walletBalance: String(after) }).where(eq(users.id, input.userId));
     return { balanceAfter: after };
   });
@@ -245,7 +245,7 @@ export async function refundToWallet(
       rentalId: input.rentalId ?? null,
       note: input.note ?? "إلغاء طلب — إرجاع رصيد",
       createdBy: input.createdBy,
-    });
+    }).returning({ id: walletTransactions.id });
     await tx.update(users).set({ walletBalance: String(after) }).where(eq(users.id, input.userId));
     return { balanceAfter: after };
   });

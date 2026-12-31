@@ -8,18 +8,18 @@ export async function getSetting(key: string, fallback = "") {
   return row?.value ?? fallback;
 }
 
-export async function refreshAccountStatus(accountId: number) {
-  const [acc] = await db.select().from(accounts).where(eq(accounts.id, accountId)).limit(1);
+export async function refreshAccountStatus(accountId: number, query: Pick<typeof db, "select" | "update"> = db) {
+  const [acc] = await query.select().from(accounts).where(eq(accounts.id, accountId)).limit(1);
   if (!acc || acc.isDeleted) return;
   // روابط الدعوة والأكواد: الحالة حسب مرات الاستخدام فقط (لا علاقة لها بالاشتراكات النشطة)
   if (acc.deliveryKind === "INVITE_LINK" || acc.deliveryKind === "LICENSE_KEY") {
     const exhausted = acc.maxUses != null && (acc.usedCount ?? 0) >= acc.maxUses;
-    await db.update(accounts).set({ status: exhausted ? "RENTED" : "AVAILABLE", updatedAt: new Date() }).where(eq(accounts.id, accountId));
+    await query.update(accounts).set({ status: exhausted ? "RENTED" : "AVAILABLE", updatedAt: new Date() }).where(eq(accounts.id, accountId));
     return;
   }
-  const activeRentals = await db.select({ id: rentals.id }).from(rentals)
+  const activeRentals = await query.select({ id: rentals.id }).from(rentals)
     .where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ACTIVE")));
-  const endedRentals = await db.select({ id: rentals.id }).from(rentals)
+  const endedRentals = await query.select({ id: rentals.id }).from(rentals)
     .where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ENDED")));
 
   let status: string;
@@ -31,12 +31,12 @@ export async function refreshAccountStatus(accountId: number) {
     if (!activeRentals.length && !endedRentals.length && acc.status !== "NEEDS_PASSWORD_CHANGE") status = "AVAILABLE";
   } else {
     // حساب بروفايلات: الحالة حسب عدد البروفايلات المتاحة فعلياً
-    const freeCount = await db.select({ id: profiles.id }).from(profiles)
+    const freeCount = await query.select({ id: profiles.id }).from(profiles)
       .where(and(eq(profiles.accountId, accountId), eq(profiles.status, "AVAILABLE")));
     if (acc.status === "NEEDS_PASSWORD_CHANGE" && activeRentals.length === 0) status = "NEEDS_PASSWORD_CHANGE";
     else status = freeCount.length > 0 ? "AVAILABLE" : "RENTED";
   }
-  await db.update(accounts).set({ status, updatedAt: new Date() }).where(eq(accounts.id, accountId));
+  await query.update(accounts).set({ status, updatedAt: new Date() }).where(eq(accounts.id, accountId));
 }
 
 let lastDailySilentRunAt = 0;

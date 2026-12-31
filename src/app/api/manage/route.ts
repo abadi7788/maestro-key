@@ -1,5 +1,5 @@
 import { db } from "@/db";
-import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts } from "@/db/schema";
+import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts, whatsappLogs } from "@/db/schema";
 import { and, eq, ne, inArray } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { requireAdmin, audit, jsonError } from "@/lib/auth";
@@ -104,7 +104,7 @@ export async function POST(req: Request) {
             balanceAfter: initialBalance,
             note: "رصيد افتتاحي عند فتح المحفظة",
             createdBy: admin.id,
-          });
+          }).returning({ id: walletTransactions.id });
         }
       }
 
@@ -254,10 +254,23 @@ export async function POST(req: Request) {
     }
     if (action === "deleteCustomer") {
       const id = Number(b.id);
-      const used = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.customerId, id)).limit(1);
-      if (used.length) return jsonError("لا يمكن حذف عميل له اشتراكات مسجلة");
-      await db.delete(customers).where(eq(customers.id, id));
-      await audit(admin, "CUSTOMER_DELETED", "customers", id, "حذف عميل");
+      if (!Number.isSafeInteger(id) || id <= 0) return jsonError("رقم العميل غير صالح", 400);
+      const outcome = await db.transaction(async (tx) => {
+        const [customer] = await tx.select({ id: customers.id }).from(customers).where(eq(customers.id, id)).for("update");
+        if (!customer) return "missing";
+        // Never cascade-delete a customer's subscription or financial history.
+        const used = await tx.select({ id: rentals.id }).from(rentals).where(eq(rentals.customerId, id)).limit(1);
+        if (used.length) return "subscriptions";
+        await tx.update(whatsappLogs).set({ customerId: null }).where(eq(whatsappLogs.customerId, id));
+        await tx.delete(customers).where(eq(customers.id, id));
+        await tx.insert(auditLogs).values({
+          userId: admin.id, username: admin.username, action: "CUSTOMER_DELETED",
+          entityType: "customers", entityId: id, details: "حذف عميل بلا اشتراكات",
+        }).returning({ id: auditLogs.id });
+        return "deleted";
+      });
+      if (outcome === "missing") return jsonError("العميل غير موجود أو حُذف مسبقاً", 404);
+      if (outcome === "subscriptions") return jsonError("العميل مرتبط باشتراكات. لا يمكن حذفه قبل إزالة اشتراكاته من صفحة الاشتراكات؛ لن تُحذف تلقائياً.", 409);
       return Response.json({ ok: true });
     }
     if (action === "deleteAudit") {
