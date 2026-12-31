@@ -1,12 +1,13 @@
 import { requireSmartCardProof } from "@/lib/smart-card-auth";
 import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
-import { rentals, customers, accounts, profiles, payments } from "@/db/schema";
+import { rentals, customers, accounts, profiles, payments, platforms } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, publishCard } from "@/lib/smart-card-guard";
+import { prepareSmartCardLogo } from "@/lib/smart-card-logo";
 import { cardAllowed, projectCard } from "@/lib/smart-card-contract";
 import { GET as credentials } from "@/app/api/sales/credentials/route";
 export const dynamic="force-dynamic";
@@ -39,7 +40,9 @@ export async function POST(req:Request) {
       const delivery=await old.json();
       if(r.profileId){const [profile]=await db.select({profileNo:profiles.profileNo}).from(profiles).where(eq(profiles.id,r.profileId)).limit(1);if(profile)delivery.profileLabel=String(profile.profileNo)}
       const card=projectCard(r,delivery,needsCode);
-      const result=await publishCard(id,card,r.isLifetime?null:r.endDate.getTime(),b.renewal===true||r.rentalType==="RENEWAL"||latestPay?.isExtension===true);
+      const [platform]=await db.select({imageUrl:platforms.imageUrl}).from(platforms).where(eq(platforms.id,r.platformId)).limit(1);
+      const serviceImage=await prepareSmartCardLogo(platform?.imageUrl);
+      const result=await publishCard(id,card,r.isLifetime?null:r.endDate.getTime(),b.renewal===true||r.rentalType==="RENEWAL"||latestPay?.isExtension===true,serviceImage);
       return Response.json({ok:true,phone:cust.phone,message:result.message,link:result.link},{headers:{"cache-control":"no-store, private"}});
     });
   } catch(e) {

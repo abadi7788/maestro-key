@@ -14,7 +14,7 @@ export function smartCardEnabled(): boolean { return process.env.SMART_CARD_ENAB
 export function smartCardConfigured(): boolean {
   try { return Boolean(config()); } catch { return false; }
 }
-export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscriptionId:string; version:number; card?:ReturnType<typeof projectCard>; expiresAt?:number|null},renewal=false) {
+export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscriptionId:string; version:number; card?:ReturnType<typeof projectCard>; expiresAt?:number|null; serviceImage?:string|null},renewal=false) {
   const c=config();
   if(!c) throw new Error("البطاقة غير مفعلة");
   const response=await fetch(new URL("/api/sync",c.url),{

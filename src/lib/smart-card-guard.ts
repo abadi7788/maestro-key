@@ -48,11 +48,11 @@ async function save(id:number, s:State) {
     .onConflictDoUpdate({target:settings.key,set:{value:JSON.stringify(s),updatedAt:new Date()}}).returning({id:settings.id});
   primary();
 }
-function lifecycle(card?:ReturnType<typeof projectCard>,expiresAt?:number|null,renewal=false){
+function lifecycle(card?:ReturnType<typeof projectCard>,expiresAt?:number|null,renewal=false,serviceImage?:string|null){
   return cardLifecycle({read:state,write:save},{
     async publish(id,version){
       if(!card)throw failure();
-      const result=await syncSmartCard({action:"publish",subscriptionId:String(id),version,card,expiresAt},renewal);
+      const result=await syncSmartCard({action:"publish",subscriptionId:String(id),version,card,expiresAt,serviceImage},renewal);
       if(!result.link||!result.message)throw failure();
       return {link:result.link,message:result.message}
     },
@@ -62,12 +62,12 @@ function lifecycle(card?:ReturnType<typeof projectCard>,expiresAt?:number|null,r
     },
   });
 }
-export async function publishCard(id:number,card:ReturnType<typeof projectCard>,expiresAt:number|null,renewal=false) {
+export async function publishCard(id:number,card:ReturnType<typeof projectCard>,expiresAt:number|null,renewal=false,serviceImage?:string|null) {
   primary();
   const secret=process.env.SMART_CARD_ADMIN_KEY?.trim();
   if(!secret)throw failure();
   const fingerprint=createHmac("sha256",secret).update(JSON.stringify([card,expiresAt])).digest("hex");
-  return lifecycle(card,expiresAt,renewal).publish(id,fingerprint,expiresAt);
+  return lifecycle(card,expiresAt,renewal,serviceImage).publish(id,fingerprint,expiresAt);
 }
 export async function revokeCard(id:number) {
   if(!smartCardEnabled()||!Number.isSafeInteger(id)||id<=0)return;
