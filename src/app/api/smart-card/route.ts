@@ -1,8 +1,9 @@
+import { CREDIT_PAID_PREFIX } from "@/lib/credit-contract";
 import { requireSmartCardProof } from "@/lib/smart-card-auth";
 import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
 import { rentals, customers, accounts, profiles, payments, platforms } from "@/db/schema";
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, and, or, notLike } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { smartCardEnabled } from "@/lib/smart-card-client";
@@ -33,7 +34,7 @@ export async function POST(req:Request) {
         if(acc.expiryDate&&(r.isLifetime||acc.expiryDate.getTime()<r.endDate.getTime()))return jsonError("صلاحية الحساب أقصر من الاشتراك؛ راجع المخزون قبل إصدار البطاقة",409);
         needsCode=(await getOtpFlags([r.accountId])).get(r.accountId)?.needsCode===true;
       }
-      const [latestPay]=await db.select({status:payments.status,isCredit:payments.isCredit,isExtension:payments.isExtension}).from(payments).where(eq(payments.rentalId,id)).orderBy(desc(payments.id)).limit(1);
+      const [latestPay]=await db.select({status:payments.status,isCredit:payments.isCredit,isExtension:payments.isExtension}).from(payments).where(and(eq(payments.rentalId,id),or(eq(payments.isCredit,false),notLike(payments.transactionRef,CREDIT_PAID_PREFIX+"%")))).orderBy(desc(payments.id)).limit(1);
       if(latestPay?.status==="PENDING"&&!latestPay.isCredit&&r.deliverySource!=="MANUAL"&&r.accountId!==null)return jsonError("السند بانتظار تأكيد المدير",409);
       const old=await credentials(new Request(new URL("/api/sales/credentials?rentalId="+id,req.url)));
       if(!old.ok)return old;

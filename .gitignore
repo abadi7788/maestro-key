@@ -26,3 +26,6 @@ npm-debug.log*
 
 # Coverage
 coverage/
+
+# Pinned receipt OCR assets generated during build
+/public/receipt-ocr/

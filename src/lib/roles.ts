@@ -52,6 +52,7 @@ export const ADMIN_ONLY_PATHS = [
   "/accounts",
   "/rentals",
   "/customers",
+  "/debts",
   "/trash",
   "/audit",
   "/settings",

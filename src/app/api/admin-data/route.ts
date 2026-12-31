@@ -1,3 +1,4 @@
+import { creditNeedsApproval, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { accounts, rentals, payments, customers, platforms, users, auditLogs, whatsappLogs, settings, paymentMethods, walletBalances } from "@/db/schema";
 import { and, count, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
@@ -20,7 +21,7 @@ export async function GET(req: Request) {
         db.select({ c: count() }).from(rentals).where(
           and(eq(rentals.activationStatus, "PENDING"), notInArray(rentals.status, ["REJECTED", "CLOSED"]), isNull(rentals.deletedAt))
         ),
-        db.select({ c: count() }).from(payments).innerJoin(rentals, eq(payments.rentalId, rentals.id)).where(and(eq(payments.status, "PENDING"), isNull(rentals.deletedAt))),
+        db.select({ c: count() }).from(payments).innerJoin(rentals, eq(payments.rentalId, rentals.id)).where(and(eq(payments.status, "PENDING"), isNull(rentals.deletedAt), sql`(${payments.isCredit}=false OR (${payments.transactionRef} LIKE ${CREDIT_ORDER_PREFIX+"%"} AND ${payments.reviewedAt} IS NULL))`)),
         db.select({ c: count() }).from(accounts).where(
           and(eq(accounts.isDeleted, false), eq(accounts.status, "NEEDS_PASSWORD_CHANGE"))
         ),
@@ -63,6 +64,7 @@ export async function GET(req: Request) {
           rentalId: payments.rentalId,
           amount: payments.amount,
           status: payments.status,
+          isCredit: payments.isCredit, reviewedAt: payments.reviewedAt,
           createdAt: payments.createdAt,
           createdBy: payments.createdBy,
           paymentMethodId: payments.paymentMethodId,
@@ -107,6 +109,7 @@ export async function GET(req: Request) {
       let pendingPaymentsCount = 0;
       let todayWalletTotal = 0;
       let todayReceiptTotal = 0;
+      let todayCreditTotal = 0;
 
       const isWalletPay = (p: { transactionRef: string | null; paymentMethodId: number | null }) =>
         Boolean(p.transactionRef?.startsWith("WALLET-") || !p.paymentMethodId);
@@ -118,7 +121,15 @@ export async function GET(req: Request) {
         if (p.status === "CONFIRMED") revenueConfirmed += amt;
         else if (p.status === "PENDING") {
           revenuePending += amt;
-          if (!archivedRentalIds.has(p.rentalId)) pendingPaymentsCount++;
+          if (!p.isCredit || creditNeedsApproval(p)) {
+            if (!archivedRentalIds.has(p.rentalId)) pendingPaymentsCount++;
+          }
+        }
+        if (p.isCredit) {
+          if (p.status === "CONFIRMED" && isToday(p.reviewedAt || p.createdAt)) {
+            todayCreditTotal += amt; todayPayments.push(p);
+          }
+          continue;
         }
         if (p.status !== "REJECTED" && isToday(p.createdAt)) {
           todayPayments.push(p);
@@ -126,7 +137,7 @@ export async function GET(req: Request) {
           else todayReceiptTotal += amt;
         }
       }
-      const todayTotalAmount = todayWalletTotal + todayReceiptTotal;
+      const todayTotalAmount = todayWalletTotal + todayReceiptTotal + todayCreditTotal;
 
       let accountsAvailable = 0;
       let accountsRented = 0;
@@ -171,11 +182,13 @@ export async function GET(req: Request) {
       }
       const walletByUser = new Map<number, number>();
       const receiptByUser = new Map<number, number>();
+      const creditByUser = new Map<number, number>();
       for (const p of todayPayments) {
         const uid = p.createdBy ?? rentalOwnerMap.get(p.rentalId);
         if (!uid) continue;
         const amt = p.amount || 0;
-        if (isWalletPay(p)) walletByUser.set(uid, (walletByUser.get(uid) || 0) + amt);
+        if (p.isCredit) creditByUser.set(uid, (creditByUser.get(uid)||0)+amt);
+        else if (isWalletPay(p)) walletByUser.set(uid, (walletByUser.get(uid) || 0) + amt);
         else receiptByUser.set(uid, (receiptByUser.get(uid) || 0) + amt);
       }
 
@@ -183,6 +196,7 @@ export async function GET(req: Request) {
         const salesCount = salesCountByUser.get(u.id) || 0;
         const walletAmount = walletByUser.get(u.id) || 0;
         const receiptAmount = receiptByUser.get(u.id) || 0;
+        const creditAmount = creditByUser.get(u.id)||0;
         return {
           userId: u.id,
           name: u.name,
@@ -190,8 +204,8 @@ export async function GET(req: Request) {
           role: u.role,
           salesCount,
           walletAmount,
-          receiptAmount,
-          totalAmount: walletAmount + receiptAmount,
+          receiptAmount, creditAmount,
+          totalAmount: walletAmount + receiptAmount + creditAmount,
         };
       }).filter((s) => s.salesCount > 0 || s.totalAmount > 0 || s.role === "STAFF" || s.role === "EMPLOYEE");
 
@@ -218,7 +232,7 @@ export async function GET(req: Request) {
         },
         dailyReconciliation: {
           todayWalletTotal,
-          todayReceiptTotal,
+          todayReceiptTotal, todayCreditTotal,
           todayTotalAmount,
           todaySalesCount: todayRentals.length,
           staffReconciliation,
@@ -251,7 +265,7 @@ export async function GET(req: Request) {
         db.select({
           rentalId: payments.rentalId,
           amount: payments.amount,
-          status: payments.status,
+          status: payments.status, isCredit: payments.isCredit,
         }).from(payments),
         db.select().from(whatsappLogs).orderBy(desc(whatsappLogs.createdAt)).limit(300),
       ]);
@@ -267,7 +281,7 @@ export async function GET(req: Request) {
 
       const paidByCust = new Map<number, number>();
       for (const p of pays) {
-        if (p.status === "REJECTED") continue;
+        if (p.status === "REJECTED" || (p.isCredit && p.status!=="CONFIRMED")) continue;
         const cid = rentalToCust.get(p.rentalId);
         if (cid !== undefined) {
           paidByCust.set(cid, (paidByCust.get(cid) || 0) + (p.amount || 0));

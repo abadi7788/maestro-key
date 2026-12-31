@@ -22,22 +22,6 @@ export default function DashboardPage() {
   });
   const [due, setDue] = useState<any[]>(() => getCached<any>("/api/rentals?view=due")?.rentals || []);
   const [jobMsg, setJobMsg] = useState(""); const [busy, setBusy] = useState(false);
-  const [creditBusy, setCreditBusy] = useState<number | null>(null);
-
-  // تأكيد سداد بيع آجل → يتحوّل إلى مدفوعة ومؤكدة ويُقيَّد في الحسابات النهائية
-  async function confirmCreditSale(paymentId: number) {
-    if (!me) return;
-    setCreditBusy(paymentId);
-    try {
-      await api("/api/actions", { method: "POST", body: JSON.stringify({ action: "confirmPayment", paymentId }) });
-      await load(me, true);
-    } catch (e: any) {
-      alert(e.message || "تعذر تأكيد سداد البيع الآجل");
-    } finally {
-      setCreditBusy(null);
-    }
-  }
-
   async function load(user: Me, force = false) {
     if (isAdminRole(user.role)) {
       const [m, d, r] = await Promise.all([
@@ -138,65 +122,10 @@ export default function DashboardPage() {
             <StatCard label="بانتظار تغيير كلمة مرور" value={s.needsPasswordChange} sub="لن تُباع قبل تغيير كلمتها يدوياً" icon={<KeyRound size={20} />} tone="bg-slate-200 text-slate-200" />
           </div>
 
-          {/* المبيعات الآجلة / المعلّقة — بيع آجل بانتظار سداد المدير */}
-          {(data?.creditSales?.length ?? 0) > 0 && (
-            <section className="overflow-hidden rounded-3xl border border-purple-400/30 bg-purple-500/[.08] p-5 sm:p-6 shadow-xl">
-              <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-purple-400/20 pb-4">
-                <div>
-                  <h2 className="flex items-center gap-2 text-base font-black text-white sm:text-lg">
-                    <Clock size={20} className="text-purple-300" />
-                    المبيعات الآجلة / المعلّقة
-                  </h2>
-                  <p className="mt-1 text-xs text-slate-400 font-semibold">
-                    عمليات بيع آجل سُلِّمت للعملاء فوراً وبانتظار السداد — اضغط «تأكيد السداد / الاعتماد» لقيدها في الحسابات النهائية.
-                  </p>
-                </div>
-                <div className="rounded-xl border border-purple-400/30 bg-purple-500/15 px-3 py-1.5 text-xs font-black text-purple-200">
-                  {data.creditSales.length} بانتظار السداد
-                </div>
-              </div>
-              <div className="overflow-x-auto rounded-2xl border border-white/10 bg-white/[.02]">
-                <table className="w-full text-right text-xs">
-                  <thead>
-                    <tr className="border-b border-white/10 bg-white/[.04] text-slate-400 font-extrabold">
-                      <th className="p-3">المنصة</th>
-                      <th className="p-3">العميل</th>
-                      <th className="p-3">الموظف</th>
-                      <th className="p-3">المبلغ المستحق</th>
-                      <th className="p-3">التاريخ</th>
-                      <th className="p-3">الحالة</th>
-                      <th className="p-3"></th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-white/5">
-                    {data.creditSales.map((c: any) => (
-                      <tr key={c.id} className="hover:bg-white/[.02] transition">
-                        <td className="p-3 font-extrabold text-white">{c.platformName}</td>
-                        <td className="p-3 font-bold text-slate-300">{c.customerName}</td>
-                        <td className="p-3 font-bold text-slate-300">{c.sellerName || "—"}</td>
-                        <td className="p-3 font-mono font-black text-purple-200">{money(c.amount)}</td>
-                        <td className="p-3 text-slate-400">{fmtDate(c.createdAt)}</td>
-                        <td className="p-3">
-                          <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-black text-amber-300">
-                            {c.rentalDeletedAt ? "في سلة المحذوفات • بانتظار السداد" : "بانتظار السداد / تأكيد المدير"}
-                          </span>
-                        </td>
-                        <td className="p-3">
-                          {c.rentalDeletedAt ? <span className="text-xs font-bold text-amber-300">استعد الاشتراك أولاً من السلة</span> : <button
-                            onClick={() => confirmCreditSale(c.id)}
-                            disabled={creditBusy === c.id}
-                            className="rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-black text-white transition hover:bg-emerald-500 disabled:opacity-60"
-                          >
-                            {creditBusy === c.id ? "جارِ الاعتماد..." : "تأكيد السداد / الاعتماد"}
-                          </button>}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
+          <Link href="/debts" className="card flex items-center gap-4 p-4 transition hover:bg-white/[.06]">
+            <span className="rounded-2xl bg-purple-500/15 p-3 text-purple-300"><Wallet size={24}/></span>
+            <div className="flex-1"><div className="font-black text-white">المستحقات والبيع الآجل</div><div className="text-xs font-semibold text-slate-400">اعتماد الآجل، الأقساط، ومتابعة ديون العملاء</div></div>
+            <ArrowLeft size={20}/></Link>
 
           {/* التحقق المالي والحسابي اليومي للمدير (Daily Financial Reconciliation) */}
           {data?.dailyReconciliation && (
@@ -217,7 +146,7 @@ export default function DashboardPage() {
               </div>
 
               {/* بطاقات الإجمالي حسب طريقة الدفع */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
                 <div className="rounded-2xl border border-amber-400/20 bg-amber-400/10 p-4">
                   <div className="flex items-center gap-2 text-xs font-bold text-amber-300">
                     <Wallet size={16} />
@@ -240,6 +169,10 @@ export default function DashboardPage() {
                   <div className="mt-1 text-[11px] text-slate-400 font-semibold">حوالات بنكية وسندات دفع مؤكدة</div>
                 </div>
 
+                <div className="rounded-2xl border border-purple-400/20 bg-purple-500/10 p-4">
+                  <div className="text-xs font-bold text-purple-300">المقبوض من البيع الآجل اليوم</div>
+                  <div className="mt-2 text-xl font-black text-white">{money(data.dailyReconciliation.todayCreditTotal || 0)}</div>
+                </div>
                 <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4">
                   <div className="flex items-center gap-2 text-xs font-bold text-emerald-300">
                     <TrendingUp size={16} />
@@ -264,6 +197,7 @@ export default function DashboardPage() {
                           <th className="p-3">عدد العمليات</th>
                           <th className="p-3">مدفوعات المحفظة</th>
                           <th className="p-3">مدفوعات السندات</th>
+                          <th className="p-3">مقبوض الآجل</th>
                           <th className="p-3 font-black text-white">إجمالي المبيعات</th>
                         </tr>
                       </thead>
@@ -276,6 +210,7 @@ export default function DashboardPage() {
                             <td className="p-3 font-bold text-slate-300">{u.salesCount}</td>
                             <td className="p-3 font-mono font-bold text-amber-300">{money(u.walletAmount)}</td>
                             <td className="p-3 font-mono font-bold text-blue-300">{money(u.receiptAmount)}</td>
+                            <td className="p-3 font-mono font-bold text-purple-300">{money(u.creditAmount||0)}</td>
                             <td className="p-3 font-mono font-black text-emerald-400">{money(u.totalAmount)}</td>
                           </tr>
                         ))}

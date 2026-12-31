@@ -1,3 +1,4 @@
+import { creditNeedsApproval, firstInstallmentRef, isFirstInstallment } from "@/lib/credit-contract";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, revokeCard, revokeCardsForAccount, revokeCardsForCustomer, revokeCardsForProfile } from "@/lib/smart-card-guard";
 import { db } from "@/db";
@@ -132,6 +133,7 @@ async function postImpl(req: Request) {
     if (action === "confirmPayment") {
       const [pay] = await db.select().from(payments).where(eq(payments.id, Number(b.paymentId))).limit(1);
       if (!pay) return jsonError("سند غير موجود", 404);
+      if (pay.isCredit) return jsonError("اعتماد البيع الآجل وتسجيل السداد من قسم المستحقات فقط", 409);
       if(!pay.isCredit)await revokeCard(pay.rentalId);
       await db.update(payments).set({ status: "CONFIRMED", reviewedBy: user.id, reviewedAt: now, rejectionReason: null }).where(eq(payments.id, pay.id));
 
@@ -191,18 +193,22 @@ async function postImpl(req: Request) {
       const reason = String(b.reason || "سند غير مقبول");
       const [pay] = await db.select().from(payments).where(eq(payments.id, Number(b.paymentId))).limit(1);
       if (!pay) return jsonError("سند غير موجود", 404);
+      if (pay.isCredit && (!isAdminRole(user.role) || !creditNeedsApproval(pay) || isFirstInstallment(pay))) {
+        return jsonError("رفض البيع الآجل غير المعتمد من المدير فقط. للعمليات المعتمدة راجع الاشتراك والمستحقات.", 409);
+      }
       await revokeCard(pay.rentalId);
       if (isStorageRef(pay.receiptImageData)) {
         await deleteReceiptFromStorage(pay.receiptImageData);
       }
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, pay.rentalId)).limit(1);
+      const downRef=pay.isCredit?firstInstallmentRef(pay.transactionRef):null;
       await db.update(payments).set({
         status: "REJECTED",
         reviewedBy: user.id,
         reviewedAt: now,
         rejectionReason: reason,
         receiptImageData: isStorageRef(pay.receiptImageData) ? null : pay.receiptImageData,
-      }).where(eq(payments.id, pay.id));
+      }).where(downRef?or(eq(payments.id,pay.id),and(eq(payments.rentalId,pay.rentalId),eq(payments.transactionRef,downRef),eq(payments.isCredit,true),eq(payments.status,"PENDING"))):eq(payments.id,pay.id));
       if (rental) {
         if (pay.isExtension && pay.previousEndDate) {
           const prevStatus = pay.previousRentalStatus || "ACTIVE";
@@ -421,7 +427,7 @@ async function postImpl(req: Request) {
           rejectionReason: `استرجاع: ${reason}`,
         }).where(eq(payments.id, p.id));
 
-        if (p.transactionRef?.startsWith("WALLET-") || !p.paymentMethodId) {
+        if (!p.isCredit && (p.transactionRef?.startsWith("WALLET-") || !p.paymentMethodId)) {
           try {
             await refundToWallet({
               userId: rental.createdBy,
@@ -590,6 +596,8 @@ async function postImpl(req: Request) {
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("طلب غير موجود", 404);
       if (rental.activationStatus === "ACTIVATED") return jsonError("هذا الطلب مُفعّل مسبقاً", 409);
+      const creditPending = await db.select().from(payments).where(and(eq(payments.rentalId,rentalId),eq(payments.isCredit,true),eq(payments.status,"PENDING")));
+      if (creditPending.some(creditNeedsApproval)) return jsonError("اعتمد البيع الآجل من المستحقات قبل التفعيل",409);
       await revokeCard(rental.id);
       const [platRow] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
       const mode = normalizeDeliveryMode(platRow?.deliveryMode);
@@ -627,9 +635,9 @@ async function postImpl(req: Request) {
 
       // التفعيل اعتماد ضمني: أكّد أي سندات معلقة على نفس الطلب وأرشفها في تيليجرام مع حذف المؤقتة
       const pendingPays = await db.select({ id: payments.id }).from(payments)
-        .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING")));
+        .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING"), eq(payments.isCredit,false)));
       await db.update(payments).set({ status: "CONFIRMED", reviewedBy: user.id, reviewedAt: now, rejectionReason: null })
-        .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING")));
+        .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING"), eq(payments.isCredit,false)));
       for (const pp of pendingPays) {
         await archivePaymentReceiptToTelegram(pp.id, user.displayName || user.username).catch(() => {});
       }
@@ -820,6 +828,8 @@ async function postImpl(req: Request) {
       const reason = String(b.reason || "تعذر توفير الرابط — تم إلغاء الطلب وإرجاع المبلغ للمحفظة");
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("طلب غير موجود", 404);
+      const credit = await db.select({id:payments.id}).from(payments).where(and(eq(payments.rentalId,rental.id),eq(payments.isCredit,true))).limit(1);
+      if (credit.length) return jsonError("البيع الآجل لا يُسترد إلى المحفظة تلقائياً؛ راجع المبالغ المقبوضة في المستحقات أولاً",409);
       await revokeCard(rental.id);
       if (rental.status === "REJECTED" || rental.refundedAt) {
         return jsonError("تم إلغاء هذا الطلب أو إرجاعه مسبقاً", 400);

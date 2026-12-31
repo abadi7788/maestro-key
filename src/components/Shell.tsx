@@ -35,6 +35,7 @@ const NAV: NavItem[] = [
   { href: "/accounts", label: "مخزون الحسابات", icon: <Boxes size={20} />, adminOnly: true, mobile: true },
   { href: "/rentals", label: "المبيعات والسندات", icon: <ReceiptText size={20} />, adminOnly: true },
   { href: "/customers", label: "العملاء", icon: <Users size={20} />, adminOnly: true },
+  { href: "/debts", label: "المستحقات", icon: <Wallet size={20} />, adminOnly: true },
   { href: "/trash", label: "سلة المحذوفات", icon: <Trash2 size={20} />, adminOnly: true },
   { href: "/my-sales", label: "طلباتي", icon: <History size={20} />, mobile: true },
   { href: "/audit", label: "سجل التدقيق", icon: <ScrollText size={20} />, adminOnly: true },

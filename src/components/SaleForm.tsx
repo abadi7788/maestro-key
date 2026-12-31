@@ -48,6 +48,8 @@ export default function SaleForm() {
     }
   }, [paymentType, canBank, canWallet, canCredit]);
   const [bankId, setBankId] = useState<number>(() => initialMeta?.paymentMethods?.[0]?.id || 0); const [ref, setRef] = useState("");
+  const [creditMode,setCreditMode]=useState<"FULL"|"INSTALLMENTS">("FULL");
+  const [creditPaidNow,setCreditPaidNow]=useState("");
   const [receipt, setReceipt] = useState(""); const [forceNew, setForceNew] = useState(false);
   const [customerEmail, setCustomerEmail] = useState(""); const [customerExtra, setCustomerExtra] = useState("");
   const [deliverySource, setDeliverySource] = useState<"AUTO" | "MANUAL">("AUTO");
@@ -61,6 +63,11 @@ export default function SaleForm() {
   const [scan, setScan] = useState<"idle" | "reading" | "ok" | "fail">("idle");
   const [scanNote, setScanNote] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
+  const scanSequence=useRef(0);
+  const scanController=useRef<AbortController|null>(null);
+  const scanFilledAmount=useRef(false);
+  useEffect(()=>()=>{scanSequence.current++;scanController.current?.abort()},[]);
+  useEffect(()=>{if(paymentType!=="RECEIPT"){scanSequence.current++;scanController.current?.abort();scanController.current=null;setScan("idle");setScanNote("");}},[paymentType]);
   const submittingRef = useRef(false);
 
   // تنظيف رقم هاتف أي دولة: يزيل المسافات والشرطات و + و00 في البداية — بدون أي قيود على دولة
@@ -163,27 +170,37 @@ export default function SaleForm() {
 
   if (!meta) return <Spinner text="جارٍ تجهيز نقطة البيع…" />;
 
+  function stopReceiptScan() {
+    scanSequence.current++;
+    scanController.current?.abort();
+    scanController.current=null;
+  }
   async function onFile(file: File | undefined) {
     if (!file) return;
     if (!file.type.startsWith("image/")) { setErr("الملف يجب أن يكون صورة سند"); return; }
-    const dataUrl = await fileToDataUrl(file);
-    setReceipt(dataUrl);
-    setScan("reading"); setScanNote("جارٍ قراءة السند بالذكاء الاصطناعي…");
+    stopReceiptScan();
+    const seq=scanSequence.current;
+    const controller=new AbortController();scanController.current=controller;
+    setErr("");setRef("");
+    if(scanFilledAmount.current){setAmount("");scanFilledAmount.current=false;}
+    setScan("reading");setScanNote("جارٍ قراءة السند محلياً…");
     try {
-      const d = await api("/api/ai/receipt", {
-        method: "POST",
-        body: JSON.stringify({ image: dataUrl, banks: (meta?.paymentMethods || []).map((x: any) => ({ id: x.id, name: x.name })) }),
-      });
-      if (d.transactionRef) setRef(d.transactionRef);
-      if (d.amount) setAmount(String(d.amount));
-      if (d.bankId) setBankId(Number(d.bankId));
-      const parts = [d.bankName && `البنك: ${d.bankName}`, d.transactionRef && `رقم العملية: ${d.transactionRef}`, d.amount && `المبلغ: ${Number(d.amount).toLocaleString("ar-YE")} ر.ي`].filter(Boolean);
-      setScan("ok");
-      setScanNote(parts.length ? `تم استخراج: ${parts.join(" • ")} — راجع قبل التأكيد` : "قُرئت الصورة. أكمل الحقول يدوياً إن لزم.");
-    } catch (e: any) {
-      setScan("fail");
-      setScanNote(e.message || "تعذر قراءة السند — أكمل البيانات يدوياً");
-    }
+      const dataUrl=await fileToDataUrl(file);
+      if(seq!==scanSequence.current)return;
+      setReceipt(dataUrl);
+      const {scanReceiptLocally}=await import("@/lib/receipt-ocr");
+      const d=await scanReceiptLocally(file,(meta?.paymentMethods||[]).map((x:any)=>({id:x.id,name:x.name})),{signal:controller.signal,onProgress:n=>{if(seq===scanSequence.current)setScanNote("جارٍ قراءة السند: "+n+"%")}});
+      if(seq!==scanSequence.current)return;
+      if(d.transactionRef)setRef(d.transactionRef);
+      if(d.amount&&Number.isSafeInteger(d.amount)){setAmount(String(d.amount));scanFilledAmount.current=true;}
+      if(d.bankId)setBankId(Number(d.bankId));
+      const parts=[d.bankName&&`البنك: ${d.bankName}`,d.transactionRef&&`رقم العملية: ${d.transactionRef}`,d.amount&&`المبلغ: ${d.amount.toLocaleString("ar-YE")} ر.ي`].filter(Boolean);
+      setScan(parts.length?"ok":"fail");
+      setScanNote(parts.length?"تم استخراج: "+parts.join(" • ")+" — راجع البيانات قبل التأكيد":"لم تُقرأ البيانات بوضوح — أكملها يدوياً.");
+    } catch (e:any) {
+      if(seq!==scanSequence.current)return;
+      setScan("fail");setScanNote(e.message||"تعذر قراءة السند — أكمل البيانات يدوياً");
+    } finally {if(seq===scanSequence.current)scanController.current=null;}
   }
 
   async function submit() {
@@ -201,9 +218,11 @@ export default function SaleForm() {
       if (numericAmount <= 0) return setErr("حدد مبلغ الطلب أولاً للخصم من المحفظة");
       if (walletBal < numericAmount) return setErr(`رصيد محفظتك غير كافٍ (${walletBal.toLocaleString()} ر.ي) والمطلوب (${numericAmount.toLocaleString()} ر.ي)`);
     } else if (paymentType === "CREDIT") {
-      // بيع آجل: لا سند ولا بنك — يُسلَّم فوراً ويسجَّل بانتظار سداد المدير
-      if (numericAmount <= 0) return setErr("حدد مبلغ البيع الآجل");
+      // البيع الآجل: القسط الأول لا يعتبر مدفوعاً قبل اعتماد المدير.
+      if (!Number.isSafeInteger(numericAmount) || numericAmount <= 0) return setErr("حدد مبلغ البيع الآجل");
+      if (creditMode === "INSTALLMENTS" && (!Number.isSafeInteger(Number(creditPaidNow)) || Number(creditPaidNow)<=0 || Number(creditPaidNow)>=numericAmount)) return setErr("حدد مبلغ القسط الأول، أقل من إجمالي الاشتراك");
     } else {
+      if(scan==="reading")return setErr("انتظر قراءة السند أو اختر الإدخال اليدوي");
       if (!bankId || !ref.trim()) return setErr("اختر البنك وأدخل رقم العملية");
       if (!receipt) return setErr("📸 إرفاق صورة السند إلزامي قبل سحب الاشتراك");
     }
@@ -243,7 +262,7 @@ export default function SaleForm() {
         method: "POST",
         body: JSON.stringify({
           platformId, durationDays: (isLinkMode && (!duration || duration < 1)) ? 0 : duration, customerName: name, customerPhone: phone,
-          paymentType,
+          paymentType, creditPaidNow: paymentType==="CREDIT"&&creditMode==="INSTALLMENTS"?Number(creditPaidNow):0,
           paymentMethodId: paymentType === "WALLET" || paymentType === "CREDIT" ? null : bankId,
           transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : paymentType === "CREDIT" ? "" : ref.trim(),
           amount: numericAmount,
@@ -283,11 +302,12 @@ export default function SaleForm() {
   }
 
   function reset() {
+    stopReceiptScan();scanFilledAmount.current=false;
     setResult(null); setPhone(""); setName(""); setLookup(null); setRef(""); setReceipt(""); 
     setForceNew(false); setSelectedAccountId(0); setSelectedProfileId(0); setRenewalMode("SAME"); setCustomerEmail(""); setCustomerExtra(""); setDeliverySource("AUTO");
     setManualEmail(""); setManualPassword(""); setManualLink(""); setManualCode(""); setManualNote(""); 
     setManualProfileName(""); setManualPin("");
-    setAmount(""); setDuration(0); setErr(""); setScan("idle"); setScanNote(""); 
+    setCreditMode("FULL"); setCreditPaidNow(""); setAmount(""); setDuration(0); setErr(""); setScan("idle"); setScanNote("");
   }
 
   // ---------------- SUBMITTED VIEW ----------------
@@ -356,7 +376,7 @@ export default function SaleForm() {
               </div>
             </div>
             <h2 className="mt-5 text-3xl font-black tracking-tight text-white">
-              {paymentType === "WALLET" ? "تم تأكيد وسحب الطلب بنجاح" : paymentType === "CREDIT" ? "تم التسليم — العملية بانتظار سداد المدير" : "تم إرسال الطلب إلى المدير"}
+              {paymentType === "WALLET" ? "تم تأكيد وسحب الطلب بنجاح" : paymentType === "CREDIT" ? "تم تسجيل البيع الآجل — بانتظار اعتماد المدير" : "تم إرسال الطلب إلى المدير"}
             </h2>
             <p className="mx-auto mt-2 max-w-md text-sm font-semibold leading-relaxed text-slate-300">{result.message}</p>
             {result.renewalNote && (
@@ -392,20 +412,16 @@ export default function SaleForm() {
               </div>
 
             <div className="relative rounded-2xl border border-white/15 bg-gradient-to-br from-white/[.06] to-white/[.02] p-6 text-center">
-              {paymentType !== "RECEIPT" ? (
+              {paymentType === "WALLET" ? (
                 <div className="space-y-4 text-right">
                   <div className="flex items-center gap-3 rounded-2xl bg-emerald-500/10 p-3 text-emerald-300 border border-emerald-500/20">
                     <CheckCircle2 size={24} className="shrink-0 text-emerald-400" />
                     <div>
                       <div className="text-sm font-black text-white">
-                        {paymentType === "CREDIT"
-                          ? "تم تسليم الاشتراك فوراً — عملية بيع آجل بانتظار سداد المدير"
-                          : "تم الخصم المباشر من المحفظة واعتماد الاشتراك فوراً"}
+                        تم الخصم المباشر من المحفظة واعتماد الاشتراك فوراً
                       </div>
                       <div className="text-xs text-slate-300">
-                        {paymentType === "CREDIT"
-                          ? "سُجِّلت العملية في «المبيعات الآجلة» — أرسل البيانات للعميل مباشرة."
-                          : "تم سحب الحساب بنجاح. يمكنك إرسال البيانات للعميل مباشرة أو نسخها."}
+                        تم سحب الحساب بنجاح. يمكنك إرسال البيانات للعميل مباشرة أو نسخها.
                       </div>
                     </div>
                   </div>
@@ -464,9 +480,9 @@ export default function SaleForm() {
                   <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-white/10 backdrop-blur">
                     <Lock size={28} className="text-[#5ba2ff]" />
                   </div>
-                  <p className="mt-3 text-base font-black text-white">بيانات الحساب مقفلة بانتظار السند</p>
+                  <p className="mt-3 text-base font-black text-white">{paymentType === "CREDIT" ? "بيانات الاشتراك مقفلة بانتظار اعتماد البيع الآجل" : "بيانات الحساب مقفلة بانتظار السند"}</p>
                   <p className="mx-auto mt-2 max-w-md text-[13px] font-semibold leading-[1.9] text-slate-300">
-                    لن تظهر البيانات قبل <b className="text-white">تأكيد المدير للسند</b>.
+                    لن تظهر البيانات قبل <b className="text-white">{paymentType==="CREDIT"?"اعتماد المدير للبيع الآجل":"تأكيد المدير للسند"}</b>.
                     بعد التأكيد افتح <b className="text-white">«مبيعاتي»</b> واضغط «عرض بيانات الحساب» لإرسالها للعميل.
                   </p>
                 </>
@@ -1010,38 +1026,26 @@ export default function SaleForm() {
                 <div>
                   <div className="text-sm font-black text-purple-200">البيع الآجل (الدفع لاحقاً)</div>
                   <div className="text-xs text-slate-300 mt-0.5">
-                    يُسلَّم الملف/الحساب للعميل فوراً الآن، وتُسجَّل العملية في «المبيعات الآجلة» بحالة
-                    <b className="text-purple-200"> بانتظار السداد / تأكيد المدير</b> — لا حاجة لسند أو بنك.
+                    بعد اعتماد المدير يُسلَّم الاشتراك ويُسجَّل المتبقي في المستحقات.
                   </div>
                 </div>
                 <Clock size={28} className="text-purple-300" />
               </div>
+              <div className="mt-3 grid grid-cols-2 gap-2">
+                <button type="button" onClick={()=>{setCreditMode("FULL");setCreditPaidNow("");}} className={`choice ${creditMode==="FULL"?"choice-selected":""}`}>كامل المبلغ مؤجل</button>
+                <button type="button" onClick={()=>setCreditMode("INSTALLMENTS")} className={`choice ${creditMode==="INSTALLMENTS"?"choice-selected":""}`}>دفع على قسطين</button>
+              </div>
+              {creditMode==="INSTALLMENTS" && <div className="mt-3 space-y-2">
+                <label className="label" htmlFor="credit-paid">المبلغ المستلم الآن (القسط الأول)</label>
+                <input id="credit-paid" className="field" type="number" min="1" step="1" inputMode="numeric" value={creditPaidNow} onChange={e=>setCreditPaidNow(e.target.value)} placeholder="مثال: 5000"/>
+                <div className="flex justify-between rounded-xl bg-white/5 px-3 py-2 text-sm"><span>المبلغ المتبقي</span><strong>{Math.max(0,Number(amount||0)-Number(creditPaidNow||0)).toLocaleString("ar-YE")} ر.ي</strong></div>
+              </div>}
             </div>
           ) : (
             <>
-              <div>
-                <label className="label"><Landmark size={14} className="ml-1 inline text-[#1e5eff]" /> البنك / وسيلة الدفع</label>
-                <div className="flex flex-wrap gap-2">
-                  {meta.paymentMethods.map((b: any) => {
-                    const active = bankId === b.id;
-                    return (
-                      <button key={b.id} type="button" onClick={() => setBankId(b.id)}
-                        className={`rounded-xl border-2 px-4 py-2.5 text-[13px] font-extrabold transition active:scale-[.98] ${
-                          active ? "border-[#63a8ff] bg-[#2f7bff] text-white shadow-lg shadow-[#2f7bff]/30" : "border-white/10 bg-white/[.04] text-slate-300 hover:border-[#63a8ff]/50 hover:text-white"
-                        }`}>{b.name}</button>
-                    );
-                  })}
-                </div>
-              </div>
-
               <div className="grid gap-4 sm:grid-cols-2">
                 <div>
-                  <label className="label"><Wallet size={14} className="ml-1 inline text-[#1e5eff]" /> رقم الحوالة / العملية</label>
-                  <input className="field" dir="ltr" style={{ textAlign: "left" }} placeholder="مثال: KRM-884120" value={ref} onChange={(e) => setRef(e.target.value)} />
-                </div>
-
-                <div>
-                  <label className="label">📸 صورة السند (كاميرا أو ألبوم)</label>
+                  <label className="label">📸 أرفق السند أولاً (قراءة تلقائية)</label>
                   <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => onFile(e.target.files?.[0])} />
                   {receipt ? (
                     <div className="group relative overflow-hidden rounded-xl border-2 border-[#26c281]">
@@ -1051,7 +1055,7 @@ export default function SaleForm() {
                           {scan === "reading" ? "جارٍ القراءة…" : "تم إرفاق السند ✓"}
                         </span>
                       </div>
-                      <button type="button" onClick={() => { setReceipt(""); setScan("idle"); setScanNote(""); }}
+                      <button type="button" onClick={() => { stopReceiptScan();setReceipt("");setRef("");if(scanFilledAmount.current){setAmount("");scanFilledAmount.current=false;}setScan("idle");setScanNote("");if(fileRef.current)fileRef.current.value=""; }}
                         className="absolute left-2 top-2 rounded-full bg-red-500 p-1.5 text-white shadow-lg transition hover:scale-110">
                         <Trash2 size={15} />
                       </button>
@@ -1067,6 +1071,26 @@ export default function SaleForm() {
                     </button>
                   )}
                 </div>
+
+                <div>
+                  <label className="label"><Wallet size={14} className="ml-1 inline text-[#1e5eff]" /> رقم الحوالة / العملية</label>
+                  <input className="field" dir="ltr" style={{ textAlign: "left" }} placeholder="مثال: KRM-884120" value={ref} onChange={(e) => setRef(e.target.value)} />
+                </div>
+              </div>
+
+              <div>
+                <label className="label"><Landmark size={14} className="ml-1 inline text-[#1e5eff]" /> البنك / وسيلة الدفع</label>
+                <div className="flex flex-wrap gap-2">
+                  {meta.paymentMethods.map((b: any) => {
+                    const active = bankId === b.id;
+                    return (
+                      <button key={b.id} type="button" onClick={() => setBankId(b.id)}
+                        className={`rounded-xl border-2 px-4 py-2.5 text-[13px] font-extrabold transition active:scale-[.98] ${
+                          active ? "border-[#63a8ff] bg-[#2f7bff] text-white shadow-lg shadow-[#2f7bff]/30" : "border-white/10 bg-white/[.04] text-slate-300 hover:border-[#63a8ff]/50 hover:text-white"
+                        }`}>{b.name}</button>
+                    );
+                  })}
+                </div>
               </div>
 
               {scan !== "idle" && (
@@ -1080,6 +1104,7 @@ export default function SaleForm() {
                     {scan === "ok" && <CheckCircle2 size={14} className="mt-0.5" />}
                     {scan === "fail" && <XCircle size={14} className="mt-0.5" />}
                     <span>{scanNote}</span>
+                    {scan==="reading"&&receipt&&<button type="button" className="mr-auto underline" onClick={()=>{stopReceiptScan();setScan("fail");setScanNote("أكمل بيانات السند يدوياً.");}}>إدخال يدوي</button>}
                   </div>
                 </div>
               )}
@@ -1105,7 +1130,7 @@ export default function SaleForm() {
           className="relative flex w-full items-center justify-center gap-3 rounded-[14px] bg-gradient-to-l from-[#63a8ff] to-[#2f7bff] px-6 py-5 text-lg font-black text-white shadow-[0_8px_28px_rgba(255,255,255,.15)] transition hover:brightness-110 active:scale-[.99] disabled:opacity-60 disabled:cursor-not-allowed">
           {busy ? <Loader2 size={22} className="animate-spin text-white" /> : <ShoppingCart size={22} className="text-white" />}
           <span>
-            {busy ? "جارٍ تأكيد الطلب وحفظ العملية فوراً…" : paymentType === "WALLET" ? "خصم من المحفظة وتأكيد الطلب فوراً" : paymentType === "CREDIT" ? "بيع آجل — تسليم فوري وانتظار سداد المدير" : (renewable && !effectiveForceNew ? "إرسال طلب التجديد والسند للمدير" : "إرسال الطلب والسند للمدير")}
+            {busy ? "جارٍ تأكيد الطلب وحفظ العملية فوراً…" : paymentType === "WALLET" ? "خصم من المحفظة وتأكيد الطلب فوراً" : paymentType === "CREDIT" ? "إرسال البيع الآجل لاعتماد المدير" : (renewable && !effectiveForceNew ? "إرسال طلب التجديد والسند للمدير" : "إرسال الطلب والسند للمدير")}
           </span>
           {!busy && <ChevronLeft size={22} className="text-white" />}
         </button>

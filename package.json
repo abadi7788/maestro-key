@@ -2,13 +2,15 @@
   "name": "nextjs-postgresql-template",
   "private": true,
   "scripts": {
-    "dev": "next dev -p 3000 -H 0.0.0.0",
-    "build": "NODE_ENV=production next build",
+    "dev": "node scripts/prepare-receipt-ocr.mjs && next dev -p 3000 -H 0.0.0.0",
+    "build": "node scripts/prepare-receipt-ocr.mjs && NODE_ENV=production next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@tesseract.js-data/ara": "1.0.0",
+    "@tesseract.js-data/eng": "1.0.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/nodemailer": "^8.0.2",
     "bcryptjs": "^3.0.3",
@@ -22,6 +24,7 @@
     "react-dom": "19.2.6",
     "resend": "^6.34.1",
     "sharp": "0.35.5",
+    "tesseract.js": "6.0.1",
     "web-push": "^3.6.7"
   },
   "devDependencies": {

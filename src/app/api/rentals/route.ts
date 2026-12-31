@@ -1,3 +1,4 @@
+import { creditNeedsApproval, isFirstInstallment } from "@/lib/credit-contract";
 import { hasPermission } from "@/lib/permissions";
 import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
@@ -67,6 +68,7 @@ export async function GET(req: Request) {
             transactionRef: payments.transactionRef,
             amount: payments.amount,
             status: payments.status,
+            isCredit: payments.isCredit, reviewedAt: payments.reviewedAt,
             isExtension: payments.isExtension,
             createdAt: payments.createdAt,
             rejectionReason: payments.rejectionReason,
@@ -90,7 +92,8 @@ export async function GET(req: Request) {
     for (const p of pays) {
       const item = {
         ...p,
-        bankName: p.bankName || (p.transactionRef?.startsWith("WALLET-") ? "المحفظة" : "غير محدد"),
+        creditNeedsApproval: creditNeedsApproval(p), firstInstallment: isFirstInstallment(p),
+        bankName: p.isCredit ? "بيع آجل" : (p.bankName || (p.transactionRef?.startsWith("WALLET-") ? "المحفظة" : "غير محدد")),
         hasReceipt: Boolean(p.hasReceipt),
         receiptArchived: Boolean(p.receiptArchived),
       };

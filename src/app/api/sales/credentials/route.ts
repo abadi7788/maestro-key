@@ -1,3 +1,4 @@
+import { creditNeedsApproval } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { rentals, accounts, profiles, payments, customers, platforms } from "@/db/schema";
 import { and, eq } from "drizzle-orm";
@@ -30,6 +31,10 @@ export async function GET(req: Request) {
     const isAdmin = isAdminRole(user.role);
     if (!isOwner && !isAdmin) return jsonError("غير مصرح لك", 403);
     if (rental.deletedAt) return jsonError("الاشتراك في سلة المحذوفات؛ استعده أولاً.", 409);
+    if (rental.refundedAt || ["REJECTED","REFUNDED"].includes(rental.status)) return jsonError("الاشتراك غير متاح",409);
+    const pendingCredit = await db.select({isCredit:payments.isCredit,status:payments.status,transactionRef:payments.transactionRef,reviewedAt:payments.reviewedAt})
+      .from(payments).where(and(eq(payments.rentalId,rentalId),eq(payments.isCredit,true),eq(payments.status,"PENDING")));
+    if (pendingCredit.some(creditNeedsApproval)) return jsonError("البيع الآجل بانتظار اعتماد المدير",409);
 
     const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
     const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);

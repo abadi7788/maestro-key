@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { AlarmClock, BellRing, Check, CheckCheck, ChevronDown, KeyRound, MessageCircle, Play, ReceiptText, ScanLine, UserMinus, X } from "lucide-react";
@@ -178,7 +179,7 @@ export default function InboxPage() {
   const endedFull = rentals.filter((r) => r.status === "ENDED" && r.accountType === "FULL");
   const endedOther = rentals.filter((r) => r.status === "ENDED" && r.accountType !== "PROFILE" && r.accountType !== "FULL");
   const needsPw = accounts.filter((a) => a.status === "NEEDS_PASSWORD_CHANGE");
-  const pendingPays = rentals.flatMap((r) => r.payments.filter((p: any) => p.status === "PENDING").map((p: any) => ({ ...p, rental: r })));
+  const pendingPays = rentals.flatMap((r) => r.payments.filter((p: any) => p.status === "PENDING" && !p.isCredit).map((p: any) => ({ ...p, rental: r })));
   const endingSoon = rentals.filter((r) => !r.isLifetime && r.status === "ACTIVE" && daysLeft(r.endDate) <= 2 && daysLeft(r.endDate) >= 0);
   // إجمالي الإجراءات المعلقة التي تتطلب تدخل يدوي فقط (لا تشمل الاشتراكات الاسترشادية)
   const total = pendingActivation.length + endedProfile.length + endedFull.length + endedOther.length + pendingPays.length + needsPw.filter((a) => !endedFull.some((r) => r.accountId === a.id)).length;
@@ -386,6 +387,7 @@ export default function InboxPage() {
         )}
       </section>
 
+      {rentals.some(r=>r.payments.some((p:any)=>p.creditNeedsApproval)) && <Link href="/debts" className="card flex items-center gap-3 p-4 font-black text-amber-300"><ReceiptText size={20}/> طلبات بيع آجل تنتظر اعتمادك</Link>}
       {/* Pending receipts */}
       <section>
         <h2 className="mb-3 flex items-center gap-2 font-black"><ReceiptText className="text-[#174ea6]" size={20} /> سندات تنتظر مراجعتك ({pendingPays.length})</h2>

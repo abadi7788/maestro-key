@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { CREDIT_ORDER_PREFIX, firstInstallmentRef, validCreditAmounts, splitCredit, creditNeedsApproval } from "@/lib/credit-contract";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, revokeCard } from "@/lib/smart-card-guard";
 import { db } from "@/db";
@@ -66,9 +68,11 @@ async function postImpl(req: Request) {
     const transactionRef = paymentType === "WALLET"
       ? (b.transactionRef || `WALLET-${Date.now().toString().slice(-6)}`)
       : paymentType === "CREDIT"
-        ? String(b.transactionRef || "").trim() || `CREDIT-${Date.now().toString().slice(-9)}`
+        ? CREDIT_ORDER_PREFIX + randomUUID()
         : String(b.transactionRef || "").trim();
     const amount = Number(b.amount || 0);
+    const creditPaidNow = paymentType === "CREDIT" ? Number(b.creditPaidNow ?? 0) : 0;
+    if (paymentType === "CREDIT" && !validCreditAmounts(amount, creditPaidNow)) return jsonError("مبلغ القسط غير صالح");
     const receipt: string = paymentType === "WALLET" || paymentType === "CREDIT" ? "" : String(b.receiptImageData || "");
     const customerName = String(b.customerName || "").trim();
     const customerPhone = cleanPhone(String(b.customerPhone || ""));
@@ -155,7 +159,7 @@ async function postImpl(req: Request) {
         );
       }
     } else if (paymentType === "CREDIT") {
-      // بيع آجل: لا سند ولا بنك — يُسلَّم فوراً ويبقى معلّقاً حتى يؤكد المدير السداد
+      // البيع الآجل يبقى قيد اعتماد المدير قبل تسليم البيانات.
       const dupCredit = await db.select({ id: payments.id }).from(payments)
         .where(eq(payments.transactionRef, transactionRef)).limit(1);
       if (dupCredit.length) return jsonError("رقم العملية الآجلة مُستخدم سابقاً", 409);
@@ -258,6 +262,20 @@ async function postImpl(req: Request) {
     const now = new Date();
     const paymentStatus = paymentType === "WALLET" ? "CONFIRMED" : "PENDING";
 
+    async function recordSalePayment(row: typeof payments.$inferInsert) {
+      if (paymentType !== "CREDIT" || creditPaidNow === 0) {
+        await db.insert(payments).values(paymentType==="CREDIT"?{...row,createdAt:now}:row).returning({id:payments.id});
+        return;
+      }
+      // Insert separately inside one database transaction: HA captures each returned ID
+      // and replicates both installments atomically with their original identifiers.
+      const parts=splitCredit(amount,creditPaidNow);
+      await db.transaction(async tx=>{
+        await tx.insert(payments).values({...row,amount:parts.first,transactionRef:firstInstallmentRef(transactionRef)!,status:"PENDING",createdAt:now}).returning({id:payments.id});
+        await tx.insert(payments).values({...row,amount:parts.remaining,status:"PENDING",createdAt:now}).returning({id:payments.id});
+      });
+    }
+
     // ---------- مسار التسليم اليدوي الفوري ----------
     if (deliverySource === "MANUAL") {
       if (!manualEmail && !manualPassword && !manualLink && !manualCode) {
@@ -281,7 +299,7 @@ async function postImpl(req: Request) {
         manualNote: manualNote || null,
       }).returning();
 
-      await db.insert(payments).values({
+      await recordSalePayment({
         rentalId: rental.id, 
         paymentMethodId: effectivePaymentMethodId, 
         transactionRef, 
@@ -294,7 +312,7 @@ async function postImpl(req: Request) {
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 
         createdBy: user.id,
-      }).returning({ id: payments.id });
+      });
 
       await processWalletDeduction(rental.id, `تسليم يدوي: ${platform.name}`);
 
@@ -332,13 +350,13 @@ async function postImpl(req: Request) {
         ok: true, rentalId: rental.id, manual: true,
         deliveryMode: mode, deliverySource: "MANUAL", isLifetime: lifetime,
         accountType: saleType,
-        message: paymentType === "WALLET" ? "تم الخصم من المحفظة والتسليم اليدوي بنجاح!" : "تم التسليم اليدوي بنجاح — انسخ البيانات وأرسلها للعميل الآن.",
+        message: paymentType === "CREDIT" ? "تم إرسال البيع الآجل للمدير للاعتماد." : paymentType === "WALLET" ? "تم الخصم من المحفظة والتسليم اليدوي بنجاح!" : "تم التسليم اليدوي بنجاح — انسخ البيانات وأرسلها للعميل الآن.",
         customer: { name: customer.name, phone: customer.phone },
         platformName: platform.name, durationDays: days,
         endDate: neededEnd.toISOString(), paymentStatus,
         walletBalance: latestWalletBalance,
-        delivered: { email: manualEmail, password: manualPassword, profileName: manualProfileName, pin: manualPin, link: manualLink, code: manualCode, note: manualNote },
-        whatsappMessage: message,
+        delivered: paymentType === "CREDIT" ? null : { email: manualEmail, password: manualPassword, profileName: manualProfileName, pin: manualPin, link: manualLink, code: manualCode, note: manualNote },
+        whatsappMessage: paymentType === "CREDIT" ? "" : message,
       });
     }
 
@@ -354,7 +372,7 @@ async function postImpl(req: Request) {
         customerEmail: customerEmail || null, customerExtra: customerExtra || null,
       }).returning();
 
-      await db.insert(payments).values({
+      await recordSalePayment({
         rentalId: rental.id, 
         paymentMethodId: effectivePaymentMethodId, 
         transactionRef, 
@@ -365,7 +383,7 @@ async function postImpl(req: Request) {
         isCredit: paymentType === "CREDIT",
         durationDays: days, 
         createdBy: user.id,
-      }).returning({ id: payments.id });
+      });
 
       await processWalletDeduction(rental.id, `طلب اشتراك: ${platform.name}`);
 
@@ -394,8 +412,8 @@ async function postImpl(req: Request) {
       
       let deliveredData: any = null;
       let waMessage = "";
-      // التسليم الفوري: المحفظة والبيع الآجل (السند البنكي يبقى مقفلاً حتى يؤكد المدير)
-      if (paymentType === "WALLET" || paymentType === "CREDIT") {
+      // التسليم الفوري للمحفظة فقط؛ البيع الآجل يحتاج اعتماد المدير.
+      if (paymentType === "WALLET") {
         const password = acc.passwordEncrypted ? decryptText(acc.passwordEncrypted) : "";
         const code = acc.licenseKeyEncrypted ? decryptText(acc.licenseKeyEncrypted) : "";
         const pin = prof?.pin || (acc.type === "FULL" ? "" : acc.pin) || "";
@@ -435,14 +453,14 @@ async function postImpl(req: Request) {
         message: paymentType === "WALLET"
           ? "تم الخصم من المحفظة واعتماد الاشتراك فوراً بنجاح!"
           : paymentType === "CREDIT"
-            ? "تم تسليم الاشتراك فوراً — العملية مسجَّلة كبيع آجل بانتظار سداد المدير."
+            ? "تم تسجيل البيع الآجل — بانتظار اعتماد المدير قبل التسليم."
             : (isRenewal ? "تم استلام طلب التجديد والسند — بانتظار مراجعة المدير." : "تم استلام طلب الاشتراك والسند — بانتظار مراجعة المدير."),
         customer: { name: customer.name, phone: customer.phone },
         platformName: platform.name,
         accountType: acc.type === "FULL" ? "FULL" : "PROFILE",
         accountDeliveryKind: accKind,
         durationDays: days, isLifetime: lifetime, deliveryMode: mode,
-        pendingReview: paymentType === "RECEIPT",
+        pendingReview: paymentType !== "WALLET",
         accountLabel: profileLabel,
         endDate: endDate.toISOString(),
         paymentStatus,
@@ -458,6 +476,11 @@ async function postImpl(req: Request) {
         .where(and(eq(rentals.customerId, customer.id), eq(rentals.platformId, platformId), isNull(rentals.deletedAt)))
         .orderBy(desc(rentals.createdAt));
       const renewable = candidates.find((r) => r.status === "ACTIVE") || candidates.find((r) => r.status === "ENDED");
+      if (renewable) {
+        const pending=await db.select({isCredit:payments.isCredit,status:payments.status,transactionRef:payments.transactionRef,reviewedAt:payments.reviewedAt}).from(payments)
+          .where(and(eq(payments.rentalId,renewable.id),eq(payments.isCredit,true),eq(payments.status,"PENDING")));
+        if(pending.some(creditNeedsApproval))return jsonError("هذا الاشتراك بانتظار اعتماد بيع آجل؛ اعتمده أولاً قبل التجديد",409);
+      }
 
 
       // ===== بحث تلقائي عن بديل شاغر من المخزون (عند تعذّر التجديد على نفس الحساب بعد انتهائه) =====
@@ -591,7 +614,7 @@ async function postImpl(req: Request) {
             }
           }
 
-          await db.insert(payments).values({
+          await recordSalePayment({
             rentalId: renewable.id,
             paymentMethodId: effectivePaymentMethodId,
             transactionRef,
@@ -605,7 +628,7 @@ async function postImpl(req: Request) {
             previousEndDate: renewable.endDate,
             previousRentalStatus: renewable.status,
             createdBy: user.id,
-          }).returning({ id: payments.id });
+          });
 
           await processWalletDeduction(renewable.id, `تجديد بنقل اشتراك: ${platform.name}`);
           await refreshAccountStatus(newAcc.id);
@@ -710,7 +733,7 @@ async function postImpl(req: Request) {
               .where(eq(profiles.id, prof.id));
           }
 
-          await db.insert(payments).values({
+          await recordSalePayment({
             rentalId: renewable.id, 
             paymentMethodId: effectivePaymentMethodId, 
             transactionRef, 
@@ -724,7 +747,7 @@ async function postImpl(req: Request) {
             previousEndDate: renewable.endDate, 
             previousRentalStatus: renewable.status, 
             createdBy: user.id,
-          }).returning({ id: payments.id });
+          });
 
           await processWalletDeduction(renewable.id, `تجديد اشتراك: ${platform.name}`);
 
@@ -853,7 +876,7 @@ async function postImpl(req: Request) {
         if (!linked.length) throw new Error(`تعذر تحديث حالة البروفايل #${claimedProfile.id} للاشتراك — أعد المحاولة`);
       }
 
-      await db.insert(payments).values({
+      await recordSalePayment({
         rentalId: rental.id, 
         paymentMethodId: effectivePaymentMethodId, 
         transactionRef, 
@@ -866,7 +889,7 @@ async function postImpl(req: Request) {
         reviewedAt: paymentType === "WALLET" ? now : null,
         durationDays: days, 
         createdBy: user.id,
-      }).returning({ id: payments.id });
+      });
 
       await processWalletDeduction(rental.id, `شراء اشتراك: ${platform.name}`);
 
