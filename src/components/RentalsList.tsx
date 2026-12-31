@@ -316,7 +316,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                   {r.payments.map((p: any) => (
                     <div key={p.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-xl bg-white/[.04] px-3 py-2.5 text-[13px]">
                       <span className="font-extrabold">🏦 {p.bankName}</span>
-                      <span className="font-mono font-bold text-slate-400" dir="ltr">{p.transactionRef}</span>
+                      <span className="font-mono font-bold text-slate-400" dir={p.isCredit?"rtl":"ltr"} title={p.transactionRef}>{p.isCredit?`عملية #${p.id}`:p.transactionRef}</span>
                       <span className="font-bold text-white">{money(p.amount)}</span>
                       {p.isExtension && <Badge tone="blue">تمديد</Badge>}
                       {p.isCredit && p.status==="PENDING" ? <Badge tone="amber">{p.firstInstallment?"قسط أول بانتظار الاعتماد":p.creditNeedsApproval?"بانتظار اعتماد الآجل":"مستحق غير مسدد"}</Badge> : paymentBadge(p.status)}

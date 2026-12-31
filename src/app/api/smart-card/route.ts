@@ -30,8 +30,11 @@ export async function POST(req:Request) {
       let needsCode=false;
       if(r.accountId){
         const [acc]=await db.select().from(accounts).where(eq(accounts.id,r.accountId)).limit(1);
-        if(!acc||acc.isDeleted||(acc.expiryDate&&new Date(acc.expiryDate).getTime()<=Date.now()))return jsonError("الحساب غير متاح",409);
-        if(acc.expiryDate&&(r.isLifetime||acc.expiryDate.getTime()<r.endDate.getTime()))return jsonError("صلاحية الحساب أقصر من الاشتراك؛ راجع المخزون قبل إصدار البطاقة",409);
+        // Customer access follows the subscription's own end date, not the
+        // inventory provider's expiry (the manager may renew that account later).
+        // Deleted/missing accounts and inactive/refunded customer subscriptions
+        // remain blocked, including via cardAllowed above.
+        if(!acc||acc.isDeleted)return jsonError("الحساب غير متاح",409);
         needsCode=(await getOtpFlags([r.accountId])).get(r.accountId)?.needsCode===true;
       }
       const [latestPay]=await db.select({status:payments.status,isCredit:payments.isCredit,isExtension:payments.isExtension}).from(payments).where(and(eq(payments.rentalId,id),or(eq(payments.isCredit,false),notLike(payments.transactionRef,CREDIT_PAID_PREFIX+"%")))).orderBy(desc(payments.id)).limit(1);

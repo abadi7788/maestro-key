@@ -23,6 +23,7 @@ import {
 import { isAdminRole } from "@/lib/roles";
 import BrandLogo from "@/components/BrandLogo";
 import AlertWatcher from "@/components/AlertWatcher";
+import CardNoticeDialog from "@/components/CardNoticeDialog";
 import StartupScreen from "@/components/StartupScreen";
 
 type NavItem = { href: string; label: string; icon: ReactNode; adminOnly?: boolean; staffOnly?: boolean; mobile?: boolean };
@@ -609,6 +610,7 @@ export default function Shell({ children }: { children: ReactNode }) {
 
         <main className="mx-auto w-full max-w-6xl px-4 py-5 sm:px-6">{children}</main>
         <AlertWatcher />
+        <CardNoticeDialog />
       </div>
 
       {/* Mobile bottom nav */}

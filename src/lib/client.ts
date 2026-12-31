@@ -1,3 +1,4 @@
+import {askCardNotice} from "./card-notice";
 export async function api<T = any>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     cache: "no-store",
@@ -355,15 +356,20 @@ export async function openSubscriptionWhatsApp(rentalId:number,phone:string,fall
   if(!Number.isSafeInteger(rentalId)||rentalId<=0){openWhatsApp(phone,fallback);return}
   if(cardSending.has(rentalId))return;cardSending.add(rentalId);
   try{
-    const r=await fetch("/api/smart-card",{method:"POST",headers:{"content-type":"application/json"},cache:"no-store",body:JSON.stringify({rentalId,renewal})});
-    const d=await r.json().catch(()=>null);
-    if(r.ok&&d?.ok&&d.message&&d.phone){openWhatsApp(d.phone,d.message);return}
-    if(d?.enabled===false){openWhatsApp(phone,fallback);return}
-    if(d?.reauthCard){if(window.confirm("لتفعيل بطاقة الاشتراك سجّل خروج ودخول بكلمة مرورك مرة واحدة. إرسال الرسالة النصية السابقة الآن؟"))openWhatsApp(phone,fallback);return}
-    if(strictValidity&&r.status>=400&&r.status<500){
-      window.alert(d?.error||"تعذر تأكيد صلاحية التجديد؛ حدّث القائمة وجرّب مرة أخرى.");
-      return;
-    }
-  }catch{}finally{cardSending.delete(rentalId)}
-  if(window.confirm("تعذر تجهيز رابط البطاقة. هل تريد فتح رسالة الواتساب النصية السابقة؟"))openWhatsApp(phone,fallback);
+    try{
+      const r=await fetch("/api/smart-card",{method:"POST",headers:{"content-type":"application/json"},cache:"no-store",body:JSON.stringify({rentalId,renewal})});
+      const d=await r.json().catch(()=>null);
+      if(r.ok&&d?.ok&&d.message&&d.phone){openWhatsApp(d.phone,d.message);return}
+      if(d?.enabled===false){openWhatsApp(phone,fallback);return}
+      if(d?.reauthCard){
+        if(await askCardNotice({title:"تسجيل الدخول مطلوب",message:"سجّل خروج ودخول بكلمة مرورك مرة واحدة لتفعيل البطاقة. يمكنك إرسال الرسالة النصية السابقة الآن.",actionLabel:"إرسال الرسالة النصية"}))openWhatsApp(phone,fallback);
+        return;
+      }
+      if([400,401,403,404,409,410,422].includes(r.status)){
+        await askCardNotice({title:strictValidity?"تعذر إرسال التجديد":"تعذر إصدار البطاقة",message:d?.error||"حدّث القائمة وتحقق من الاشتراك قبل المحاولة مجدداً."});
+        return;
+      }
+    }catch{}
+    if(await askCardNotice({title:"تعذر تجهيز رابط البطاقة",message:"هل تريد فتح رسالة واتساب النصية السابقة بدلاً من الرابط؟",actionLabel:"إرسال الرسالة النصية"}))openWhatsApp(phone,fallback);
+  }finally{cardSending.delete(rentalId)}
 }
