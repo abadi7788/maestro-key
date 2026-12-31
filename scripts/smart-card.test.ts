@@ -39,6 +39,19 @@ test("new and renewal messages never include credentials or administration link"
   if(renewal)assert(msg.includes("تجديد"));
  }
 });
+test("WhatsApp activation keeps the store style and clear delivery type without sensitive fields",()=>{
+ const expiry=new Date("2027-03-31T12:00:00+03:00");
+ const full=projectCard(r,{...d,accountType:"FULL"});
+ const msg=smartCardMessage(full,"https://card.example.test/card/#opaque",expiry);
+ assert(msg.includes("مرحباً عميل وهمي 🎉"));
+ assert(msg.includes("تم تفعيل اشتراك Netflix بنجاح من متجر مايسترو كي 🔑"));
+ assert(msg.includes("👤 حساب كامل خاص"));
+ assert(msg.includes("⏳ صالح حتى: ٣١ مارس ٢٠٢٧"));
+ assert(!msg.includes(d.password));
+ const other=projectCard(r,{...d,accountType:"PROFILE"});
+ assert(smartCardMessage(other,"https://card.example.test/card/#opaque",expiry).includes("👤 البروفايل: 3"));
+ assert(!smartCardMessage(other,"https://card.example.test/card/#opaque",expiry).includes("حساب كامل خاص"));
+});
 test("source-level coverage for guarded rental lifecycle, credential permission and external backup filtering",()=>{
  const act=readFileSync("src/app/api/actions/route.ts","utf8");
  for(const action of ["rejectPayment","editRental","rollbackRental","archiveRental","hardDeleteRental","freeProfile","activateRental","cancelAndRefundToWallet","compensateReplacement"])assert(act.includes('action === "'+action+'"'));

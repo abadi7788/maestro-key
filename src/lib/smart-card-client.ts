@@ -28,6 +28,6 @@ export async function syncSmartCard(payload: {action:"publish"|"revoke"; subscri
   if(data.ok!==true||data.version!==payload.version)throw new Error("تعذر تأكيد مزامنة البطاقة");
   if(payload.action==="revoke")return {ok:true as const};
   if(!payload.card||!data.token||!/^[A-Za-z0-9_-]{43}$/.test(data.token))throw new Error("نتيجة البطاقة غير صالحة");
-  const link=new URL(renewal?"/renew/":"/",publicCardUrl);link.hash=data.token;
+  const link=new URL(renewal?"/renew/":"/card/",publicCardUrl);link.hash=data.token;
   return {ok:true as const,link:link.href,message:smartCardMessage(payload.card,link.href,payload.expiresAt?new Date(payload.expiresAt):null,renewal)};
 }

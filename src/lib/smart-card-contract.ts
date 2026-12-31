@@ -39,17 +39,31 @@ export function projectCard(r: RentalForCard, delivery: Delivery, needsCode = fa
   return b;
 }
 export function smartCardMessage(card: ReturnType<typeof projectCard>, url: string, expiresAt: Date | null, renewal = false) {
-  const date = expiresAt ? new Intl.DateTimeFormat("ar-YE",{dateStyle:"medium",timeZone:"Asia/Aden"}).format(expiresAt) : "مدى الحياة";
-  return [
-    "مرحباً "+card.customer+" 👋",
-    renewal ? "تم تجديد اشتراكك بنجاح" : "تم تفعيل اشتراكك بنجاح",
-    "الخدمة: "+card.service,
-    card.email ? "البريد الإلكتروني: "+card.email : "",
-    card.profile ? "البروفايل: "+card.profile : "",
-    "المدة: "+(card.lifetime ? "مدى الحياة" : card.durationDays+" يوم"),
-    "الانتهاء: "+date,
-    "بطاقة الاشتراك: "+url,
-    "افتح الرابط لنسخ بياناتك. احتفظ بالرابط ولا تشاركه.",
-    "Maestro Key",
-  ].filter(Boolean).join("\n");
+  const date = expiresAt ? new Intl.DateTimeFormat("ar-YE", {
+    day: "numeric", month: "long", year: "numeric", timeZone: "Asia/Aden", numberingSystem: "arab", calendar: "gregory",
+  }).format(expiresAt) : "مدى الحياة";
+  const duration = Number(card.durationDays).toLocaleString("ar-YE", { numberingSystem: "arab", useGrouping: false });
+  const typeLine = card.kind === "FULL" ? "👤 حساب كامل خاص"
+    : card.kind === "PROFILE" ? (card.profile ? "👤 البروفايل: " + card.profile : "👤 اشتراك بروفايل")
+    : card.kind === "INVITE_LINK" ? "🔗 رابط دعوة أو تفعيل"
+    : card.kind === "LICENSE_KEY" ? "🎟️ مفتاح تفعيل رقمي"
+    : card.kind === "CUSTOMER_EMAIL" ? "✅ تم التفعيل على إيميلك"
+    : card.kind === "MANUAL" ? "👤 تسليم خاص" : "";
+  const intro = [
+    "مرحباً " + card.customer + " 🎉",
+    "تم " + (renewal ? "تجديد" : "تفعيل") + " اشتراك " + card.service + " بنجاح من متجر مايسترو كي 🔑",
+  ];
+  const details = [
+    card.email ? "📧 الإيميل: " + card.email : "",
+    typeLine,
+    card.lifetime ? "" : "🗓️ المدة: " + duration + " يوم",
+    card.lifetime ? "⏳ الصلاحية: مدى الحياة" : "⏳ صالح حتى: " + date,
+  ].filter(Boolean);
+  const delivery = [
+    "🔗 بطاقة اشتراكك:",
+    url,
+    "افتح الرابط لنسخ بيانات اشتراكك.",
+    "استمتع باشتراكك! لا تشارك الرابط أو البيانات مع أحد.",
+  ];
+  return [intro.join("\n"), details.join("\n"), delivery.join("\n")].join("\n\n");
 }
