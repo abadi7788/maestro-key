@@ -311,7 +311,7 @@ async function postImpl(req: Request) {
     if (action === "saveSettings") {
       const entries = Object.entries(b.settings || {}) as [string, string][];
       for (const [key, value] of entries) {
-        if(key.startsWith("smart_card_")) continue;
+        if(key.startsWith("smart_card_")||key.startsWith("receipt_evidence_")||key.startsWith("receipt_archive_cleanup_")) continue;
         if (key === "smtp_pass" && !String(value || "").trim()) continue;
         const stored = key === "smtp_pass" && value && !String(value).startsWith("v1:") ? encryptText(String(value)) : String(value);
         const exists = await db.select({ id: settings.id }).from(settings).where(eq(settings.key, key)).limit(1);

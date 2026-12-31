@@ -1,11 +1,18 @@
 "use client";
+import ReceiptAssessmentSummary from "@/components/ReceiptAssessmentSummary";
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { Check, Copy, ExternalLink, KeyRound, Loader2, Lock, MessageCircle, Pencil, ReceiptText, RotateCcw, Search, ShieldAlert, Trash2, Undo2, X } from "lucide-react";
 import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, openWhatsApp, openSubscriptionWhatsApp, daysLeft, type Me } from "@/lib/client";
+import { CREDIT_PAID_PREFIX } from "@/lib/credit-contract";
 import { isAdminRole } from "@/lib/roles";
 import { Badge, CopyBtn, Empty, Modal, PlatformLogo, ReceiptButton, Spinner, paymentBadge, rentalBadge } from "@/components/ui";
+
+function pendingBankReview(rows:any[]) {
+  const latest=rows.filter(p=>!p.isCredit||!p.transactionRef?.startsWith(CREDIT_PAID_PREFIX)).reduce((a,p)=>!a||p.id>a.id?p:a,null as any);
+  return Boolean(latest&&!latest.isCredit&&latest.status==="PENDING");
+}
 
 export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
   const buildUrl = (st: string, ps: string) => {
@@ -305,6 +312,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       {p.isCredit && p.status==="PENDING" ? <Badge tone="amber">{p.firstInstallment?"قسط أول بانتظار الاعتماد":p.creditNeedsApproval?"بانتظار اعتماد الآجل":"مستحق غير مسدد"}</Badge> : paymentBadge(p.status)}
                       {p.status === "REJECTED" && p.rejectionReason && <span className="font-bold text-red-300">سبب: {p.rejectionReason}</span>}
                       <span className="mr-auto" />
+                      {isAdmin && p.receiptAssessment&&<div className="w-full"><ReceiptAssessmentSummary assessment={p.receiptAssessment} price={p.amount}/></div>}
                       {isAdmin && p.hasReceipt && <ReceiptButton paymentId={p.id} />}
                       {isAdmin && p.status==="PENDING" && p.isCredit && <Link href="/debts" className="btn-ghost py-1.5 text-xs">إدارة المستحقات</Link>}
                       {isAdmin && p.status === "PENDING" && !p.isCredit && (
@@ -318,12 +326,12 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 </div>
 
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {!r.payments.some((p:any)=>p.creditNeedsApproval) && (r.payments.some((p: any) => p.status === "CONFIRMED" || (p.isCredit && p.status==="PENDING" && !p.firstInstallment)) || r.activationStatus === "ACTIVATED") && (
+                  {!r.payments.some((p:any)=>p.creditNeedsApproval) && !pendingBankReview(r.payments) && (r.payments.some((p: any) => p.status === "CONFIRMED" || (p.isCredit && p.status==="PENDING" && !p.firstInstallment)) || r.activationStatus === "ACTIVATED") && (
                     <button onClick={() => openCreds(r)} className="inline-flex items-center gap-1.5 rounded-xl bg-[#0e1526] px-3.5 py-2 text-xs font-extrabold text-white transition hover:bg-[#182238] active:scale-[.98]">
                       <KeyRound size={15} className="text-[#174ea6]" /> {r.deliveryMode === "LINK_ONLY" ? "عرض رابط التفعيل ✓" : r.accountType ? "عرض بيانات الحساب ✓" : "عرض حالة التفعيل ✓"}
                     </button>
                   )}
-                  {(r.payments.some((p:any)=>p.creditNeedsApproval) || (r.payments.some((p: any) => p.status === "PENDING" && !p.isCredit) && r.activationStatus !== "ACTIVATED")) && (
+                  {(r.payments.some((p:any)=>p.creditNeedsApproval) || pendingBankReview(r.payments)) && (
                     <span className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500/10 px-3 py-2 text-xs font-bold text-amber-300"><Lock size={13} /> {r.accountType ? "البيانات مقفلة — بانتظار تأكيد المدير" : "بانتظار تفعيل المدير"}</span>
                   )}
                   {isAdmin && r.activationStatus === "PENDING" && (

@@ -1,7 +1,8 @@
+import type { ReceiptCurrency, ReceiptOperation } from "./receipt-validation";
 /** Extract only explicitly labelled, unambiguous fields from local OCR text.
  * This is a suggestion, never a substitute for checking the receipt. */
 export type ReceiptBank = { id: number; name: string };
-export type ReceiptScan = { transactionRef?: string; amount?: number; bankId?: number; bankName?: string };
+export type ReceiptScan = { transactionRef?: string; amount?: number; bankId?: number; bankName?: string; currency?: ReceiptCurrency; operation?: ReceiptOperation };
 
 function digits(text: string) {
   return text.replace(/[٠-٩]/g, c => String(c.charCodeAt(0) - 0x660))
@@ -13,7 +14,14 @@ function digits(text: string) {
 const REF_LABEL = /(?:رقم\s+(?:مرجع(?:\s+(?:العمليه|العملية|الحوالة))?|المرجع|العمليه|العملية|الحواله|الحوالة|التحويل|المعامله|المعاملة|السند|الايصال|الاشعار)|(?:transfer|transaction)\s*(?:reference|ref\.?|id|number|no\.?|#)|(?:reference|ref\.?)\s*(?:number|no\.?|id|#)?)/gi;
 const AMOUNT_LABEL = /(?:قيمة\s+(?:الحوالة|الحواله|التحويل|العملية|العمليه)|اجمالي\s+(?:المبلغ|الحوالة|الحواله)|(?:^|\s)المبلغ(?:\s+(?:المحول|المدفوع|المستلم|الاجمالي))?|\b(?:(?:transfer(?:red)?|transaction|total|paid|received)\s+amount|amount\s+(?:paid|transferred|received)|amount)\b)/gi;
 const AMBIGUOUS_MONEY = /(?:عموله|عمولة|رسوم|رصيد|باقي|متبقي|الباقي|المتبقي|ضريبه|ضريبة|خصم|مصاريف|\b(?:fee|fees|balance|remaining|tax|vat|discount|commission)\b)/i;
-const OTHER_CURRENCY = /(?:دولار|سعودي|سعودى|درهم|يورو|\b(?:usd|sar|aed|eur|gbp|egp|omr|qar|kwd|bhd|jod|cny|rs)\b|\$|€|£)/i;
+const OTHER_CURRENCY = /(?:دولار|درهم|يورو|\b(?:usd|aed|eur|gbp|egp|omr|qar|kwd|bhd|jod|cny)\b|\$|€|£)/i;
+const YER=/\bYER\b|ريال\s*يمني|(?:^|\s)ر\.?\s*ي(?=\s|$|[،.,:])/i;
+const SAR=/\bSAR\b|ريال\s*سعودي|(?:^|\s)ر\.?\s*س(?=\s|$|[،.,:])/i;
+function currencyOf(text:string):ReceiptCurrency{
+  if(OTHER_CURRENCY.test(text))return "UNKNOWN";
+  const y=YER.test(text),r=SAR.test(text);
+  return y===r?"UNKNOWN":y?"YER":"SAR";
+}
 const SEP = /^\s*[:：=\-–—#]?\s*/;
 const REF_VALUE = /^[a-z0-9][a-z0-9/-]{4,39}(?![a-z0-9/-])/i;
 const AMOUNT_VALUE = /^([0-9][0-9,٬٫.\u00a0\u202f ]*)(?![a-z0-9/])/i;
@@ -25,20 +33,21 @@ function parseRef(value: string) {
   return match;
 }
 
-function parseAmount(value: string) {
-  // Don't convert decimal cents, unidentified currencies or balances into YER.
+function parseAmount(value: string, fallback:ReceiptCurrency) {
   if (OTHER_CURRENCY.test(value)) return undefined;
-  const afterLabel = value.replace(/^\s*[:：=]?\s*/, "");
+  const explicit=currencyOf(value);
+  if(YER.test(value)&&SAR.test(value))return undefined;
+  const currency=explicit==="UNKNOWN"?fallback:explicit;
+  // Accept a prefix or suffix currency without interpreting an unqualified rial as YER.
+  const afterLabel = value.replace(/^\s*[:：=]?\s*/, "").replace(/^(?:YER|SAR)\s+/i,"");
   const token = afterLabel.match(AMOUNT_VALUE)?.[1]?.trim();
   if (!token || /^[0-9]+[/:-]/.test(afterLabel) || /^0+[,٬]/.test(token)) return undefined;
-  // A dot or Arabic decimal point may denote .00 only; the remaining groups must be true thousands groups.
-  const decimal = token.replace(/٫/g, ".");
-  const parts = decimal.split(".");
-  if (parts.length > 2 || (parts.length === 2 && !/^0{1,2}$/.test(parts[1]))) return undefined;
-  const int = parts[0].replace(/[,٬\u00a0\u202f]/g, " ");
-  if (!/^(?:\d+|\d{1,3}(?: \d{3})+)$/.test(int)) return undefined;
-  const amount = Number(int.replace(/ /g, ""));
-  return Number.isSafeInteger(amount) && amount > 0 && amount <= 2147483647 ? amount : undefined;
+  const parts = token.replace(/٫/g, ".").split(".");
+  if (parts.length>2 || (parts.length===2 && !(currency==="SAR"?/^\d{1,2}$/:/^0{1,2}$/).test(parts[1])))return undefined;
+  const int=parts[0].replace(/[,٬\u00a0\u202f]/g," ");
+  if(!/^(?:\d+|\d{1,3}(?: \d{3})+)$/.test(int))return undefined;
+  const amount=Number(int.replace(/ /g,"")+(parts[1]?"."+parts[1]:""));
+  return Number.isFinite(amount)&&amount>0&&amount<=2147483647?JSON.stringify({amount,currency}):undefined;
 }
 
 function findLabelled<T>(lines: string[], label: RegExp, parse: (value: string) => T | undefined, skip?: RegExp) {
@@ -93,10 +102,14 @@ function parseBank(text: string, banks: ReceiptBank[]): Pick<ReceiptScan, "bankI
   return matches.length === 1 ? { bankId: matches[0].id, bankName: matches[0].name } : {};
 }
 export function parseReceiptText(text: string, banks: ReceiptBank[]): ReceiptScan {
-  const lines = digits(text).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  return {
-    ...parseBank(lines.join("\n"), banks),
-    transactionRef: findLabelled(lines, REF_LABEL, parseRef),
-    amount: findLabelled(lines, AMOUNT_LABEL, parseAmount, AMBIGUOUS_MONEY),
-  };
+  const lines = digits(text).split(/\r?\n/).map(line => line.replace(/^[\s|│¦]+|[\s|│¦]+$/g,"").trim()).filter(Boolean);
+  const all=lines.join("\n");
+  const fallback=currencyOf(all);
+  const candidate=findLabelled(lines,AMOUNT_LABEL,v=>parseAmount(v,fallback),AMBIGUOUS_MONEY);
+  const money=candidate?JSON.parse(candidate) as Pick<ReceiptScan,"amount"|"currency">:{};
+  const operationText=all.toLowerCase();
+  const transfer=/fund\s+transfer|(?:type|نوع\s+العمليه|نوع\s+العملية)\s*[:：-]?\s*(?:transfer|حواله|حوالة|تحويل)|تحويل\s+من\s+حساب/i.test(operationText);
+  const deposit=/cash\s+deposit|(?:type|نوع\s+العمليه|نوع\s+العملية)\s*[:：-]?\s*(?:deposit|ايداع)|ايداع\s+نقدي/i.test(operationText);
+  const operation:ReceiptOperation|undefined=transfer===deposit?undefined:transfer?"TRANSFER":"DEPOSIT";
+  return {...parseBank(all,banks),transactionRef:findLabelled(lines,REF_LABEL,parseRef),...money,currency:money.currency??(fallback==="UNKNOWN"?undefined:fallback),operation};
 }

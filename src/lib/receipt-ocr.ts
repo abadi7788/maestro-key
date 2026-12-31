@@ -20,7 +20,9 @@ async function receiptCanvas(file: File): Promise<HTMLCanvasElement> {
       img.src = url;
     });
     if (!img.naturalWidth || !img.naturalHeight) throw new Error("صورة غير صالحة");
-    const scale = Math.min(1, 2200 / Math.max(img.naturalWidth, img.naturalHeight));
+    const maxSide=Math.max(img.naturalWidth,img.naturalHeight);
+    // Small cropped mobile receipts need more pixels for adjacent RTL reference labels.
+    const scale=maxSide<1500?Math.min(3,1500/maxSide):Math.min(1,2200/maxSide);
     const canvas = document.createElement("canvas");
     canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
@@ -87,14 +89,21 @@ export async function scanReceiptLocally(file: File, banks: ReceiptBank[], optio
     // Receipt screenshots mostly form a single column. AUTO layout can incorrectly
     // drop adjacent Latin digits on RTL lines; the first pass keeps that column intact.
     const primary = await read(PSM.SINGLE_BLOCK);
-    if (stopped || (primary.transactionRef && primary.amount && primary.bankId)) return primary;
+    if (stopped || (primary.transactionRef && primary.amount && primary.bankId && primary.currency && primary.currency!=="UNKNOWN")) return primary;
     const alternate = await read(PSM.SPARSE_TEXT);
     const combine = <T>(a: T | undefined, b: T | undefined) =>
       a !== undefined && b !== undefined && a !== b ? undefined : a ?? b;
     const bankId = combine(primary.bankId, alternate.bankId);
+    const amount=combine(primary.amount,alternate.amount);
+    const currency=primary.amount!==undefined&&alternate.amount!==undefined
+      ? combine(primary.currency==="UNKNOWN"?undefined:primary.currency,alternate.currency==="UNKNOWN"?undefined:alternate.currency)
+      : primary.amount!==undefined?primary.currency:alternate.amount!==undefined?alternate.currency:combine(primary.currency,alternate.currency);
+    const conflict=primary.currency!==undefined&&alternate.currency!==undefined&&primary.currency!=="UNKNOWN"&&alternate.currency!=="UNKNOWN"&&primary.currency!==alternate.currency;
     return {
       transactionRef: combine(primary.transactionRef, alternate.transactionRef),
-      amount: combine(primary.amount, alternate.amount),
+      amount: conflict?undefined:amount,
+      currency:conflict?undefined:currency,
+      operation:combine(primary.operation,alternate.operation),
       bankId,
       bankName: bankId === undefined ? undefined : banks.find(b => b.id === bankId)?.name,
     };

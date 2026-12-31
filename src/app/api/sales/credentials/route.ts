@@ -1,7 +1,7 @@
-import { creditNeedsApproval } from "@/lib/credit-contract";
+import { creditNeedsApproval,CREDIT_PAID_PREFIX } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { rentals, accounts, profiles, payments, customers, platforms } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, desc, or, notLike } from "drizzle-orm";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
@@ -35,11 +35,15 @@ export async function GET(req: Request) {
     const pendingCredit = await db.select({isCredit:payments.isCredit,status:payments.status,transactionRef:payments.transactionRef,reviewedAt:payments.reviewedAt})
       .from(payments).where(and(eq(payments.rentalId,rentalId),eq(payments.isCredit,true),eq(payments.status,"PENDING")));
     if (pendingCredit.some(creditNeedsApproval)) return jsonError("البيع الآجل بانتظار اعتماد المدير",409);
+    const [latestPurchase]=await db.select({status:payments.status,isCredit:payments.isCredit}).from(payments)
+      .where(and(eq(payments.rentalId,rentalId),or(eq(payments.isCredit,false),notLike(payments.transactionRef,CREDIT_PAID_PREFIX+"%"))))
+      .orderBy(desc(payments.id)).limit(1);
+    if(latestPurchase?.status==="PENDING"&&!latestPurchase.isCredit)return jsonError("السند بانتظار اعتماد المدير",409);
 
     const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
     const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
 
-    // ---------- التسليم اليدوي الفوري: البيانات من الموظف نفسه — تُعرض فوراً ----------
+    // ---------- التسليم اليدوي: بيانات الطلب المعتمد فقط ----------
     if (rental.deliverySource === "MANUAL") {
       const mPass = decryptText(rental.manualPasswordEncrypted);
       const mCode = decryptText(rental.manualCodeEncrypted);

@@ -18,7 +18,8 @@ test("unlabelled phone/account numbers not accepted",()=>{
 });
 test("ambiguity and foreign currencies stay manual",()=>{
   assert.equal(parseReceiptText("المبلغ: 5000\nالمبلغ المحول: 6000",banks).amount,undefined);
-  assert.equal(parseReceiptText("المبلغ: ٥٠٠٠ ريال سعودي",banks).amount,undefined);
+  const sar=parseReceiptText("المبلغ: ٥٠٠٠ ريال سعودي",banks);
+  assert.equal(sar.amount,5000);assert.equal(sar.currency,"SAR");
   assert.equal(parseReceiptText("Amount: 5,000.50 USD",banks).amount,undefined);
   assert.equal(parseReceiptText("Amount: 3,50",banks).amount,undefined);
   assert.equal(parseReceiptText("رقم الحوالة: 2026-12-31",banks).transactionRef,undefined);
@@ -35,3 +36,6 @@ test("unrelated balances, discounts, expenses and excessive value rejected",()=>
   assert.equal(parseReceiptText("المبلغ: 999999999999",banks).amount,undefined);
   assert.equal(parseReceiptText("Amount: -5000",banks).amount,undefined);
 });
+
+test("Kuraimi reversed amount label and transaction type",()=>{const d=parseReceiptText("33,100.00 YER المبلغ\nرقم المرجع FT12345678\nFund Transfer - Other Customer\nنوع العملية",banks);assert.equal(d.amount,33100);assert.equal(d.currency,"YER");assert.equal(d.operation,"TRANSFER");assert.equal(d.transactionRef,"FT12345678")});
+test("SAR decimal, with a separate fee, is not interpreted as YER",()=>{const d=parseReceiptText("Amount: 12.50 SAR\nFee: 1.00 SAR\nCash Deposit",banks);assert.equal(d.amount,12.5);assert.equal(d.currency,"SAR");assert.equal(d.operation,"DEPOSIT")});

@@ -374,7 +374,7 @@ export async function GET(req: Request) {
         walletBalance: balanceMap.get(u.id) ?? 0,
       }));
       const map: Record<string, string> = {};
-      for (const r of rows) if(!r.key.startsWith("smart_card_")) map[r.key] = r.value;
+      for (const r of rows) if(!r.key.startsWith("smart_card_")&&!r.key.startsWith("receipt_evidence_")&&!r.key.startsWith("receipt_archive_cleanup_")) map[r.key] = r.value;
       return Response.json({
         settings: map,
         users: enrichedUsers,

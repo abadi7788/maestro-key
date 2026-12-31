@@ -1,9 +1,10 @@
+import { assessReceipt, normalizeEvidence, RECEIPT_EVIDENCE_PREFIX, type ReceiptAssessment } from "@/lib/receipt-validation";
 import { randomUUID } from "node:crypto";
 import { CREDIT_ORDER_PREFIX, firstInstallmentRef, validCreditAmounts, splitCredit, creditNeedsApproval } from "@/lib/credit-contract";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, revokeCard } from "@/lib/smart-card-guard";
 import { db } from "@/db";
-import { accounts, profiles, customers, rentals, payments, platforms, walletBalances, paymentMethods } from "@/db/schema";
+import { accounts, profiles, customers, rentals, payments, platforms, walletBalances, paymentMethods, settings } from "@/db/schema";
 import { and, asc, desc, eq, inArray, isNull, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { deductFromWallet, refundToWallet } from "@/lib/wallet";
 import { requireUser, audit, jsonError } from "@/lib/auth";
@@ -71,6 +72,7 @@ async function postImpl(req: Request) {
         ? CREDIT_ORDER_PREFIX + randomUUID()
         : String(b.transactionRef || "").trim();
     const amount = Number(b.amount || 0);
+    let receiptAssessment:ReceiptAssessment|null=null;
     const creditPaidNow = paymentType === "CREDIT" ? Number(b.creditPaidNow ?? 0) : 0;
     if (paymentType === "CREDIT" && !validCreditAmounts(amount, creditPaidNow)) return jsonError("مبلغ القسط غير صالح");
     const receipt: string = paymentType === "WALLET" || paymentType === "CREDIT" ? "" : String(b.receiptImageData || "");
@@ -166,6 +168,13 @@ async function postImpl(req: Request) {
     } else {
       if (!paymentMethodId || !transactionRef) return jsonError("يجب اختيار البنك وإدخال رقم العملية لإتمام العملية");
       if (!receipt || !receipt.startsWith("data:image")) return jsonError("إرفاق صورة السند إلزامي — صوّر السند أو ارفعه من الألبوم");
+      if(!Number.isSafeInteger(amount)||amount<=0||amount>2147483647)return jsonError("حدد سعر الاشتراك بالريال اليمني");
+      const evidence=normalizeEvidence(b.receiptEvidence);
+      if(!evidence)return jsonError("حدّث التطبيق وأعد قراءة بيانات السند");
+      const [bank]=await db.select({name:paymentMethods.name}).from(paymentMethods).where(eq(paymentMethods.id,paymentMethodId!)).limit(1);
+      if(!bank)return jsonError("البنك غير موجود");
+      receiptAssessment=assessReceipt(amount,bank.name,evidence);
+      if(receiptAssessment.status==="SHORT")return jsonError("المبلغ ناقص "+receiptAssessment.shortage+" ريال يمني؛ راجع سعر الاشتراك والسند",400);
       if (receipt.length > 2_200_000) return jsonError("صورة السند كبيرة جداً، أعد تصويرها");
       if (!isSupabaseStorageConfigured()) return jsonError("تخزين السندات غير متاح؛ لم تُحفظ العملية أو الصورة داخل قاعدة البيانات",503);
       const parsedReceipt=parseDataUrlImage(receipt);
@@ -268,6 +277,17 @@ async function postImpl(req: Request) {
     const paymentStatus = paymentType === "WALLET" ? "CONFIRMED" : "PENDING";
 
     async function recordSalePayment(row: typeof payments.$inferInsert) {
+      if(paymentType==="RECEIPT"){
+        if(!receiptAssessment)throw new Error("بيانات السند غير مكتملة");
+        const assessment=receiptAssessment;
+        // Metadata is small text only, not an image. Save it atomically with the
+        // existing YER price/payment; never substitute the OCR amount for that price.
+        await db.transaction(async tx=>{
+          const [saved]=await tx.insert(payments).values(row).returning({id:payments.id});
+          await tx.insert(settings).values({key:RECEIPT_EVIDENCE_PREFIX+saved.id,value:JSON.stringify(assessment),updatedAt:new Date()}).returning({id:settings.id});
+        });
+        return;
+      }
       if (paymentType !== "CREDIT" || creditPaidNow === 0) {
         await db.insert(payments).values(paymentType==="CREDIT"?{...row,createdAt:now}:row).returning({id:payments.id});
         return;
@@ -342,8 +362,8 @@ async function postImpl(req: Request) {
       });
 
       await notifyAdmin({
-        title: paymentType === "WALLET" ? "تسليم يدوي (مدفوع بالمحفظة)" : "تسليم يدوي فوري",
-        body: `سلّم ${user.displayName || user.username} اشتراك ${customer.name} (${platform.name}) — ${paymentType === "WALLET" ? "خُصم من المحفظة" : "السند بانتظار المراجعة"}`,
+        title: paymentType === "WALLET" ? "تسليم يدوي (مدفوع بالمحفظة)" : "طلب تسليم يدوي بانتظار الاعتماد",
+        body: `سجّل ${user.displayName || user.username} اشتراك ${customer.name} (${platform.name}) — ${paymentType === "WALLET" ? "خُصم من المحفظة" : "الطلب بانتظار اعتماد المدير"}`,
         kind: "MANUAL_SALE",
         href: "/rentals",
       });
@@ -355,13 +375,13 @@ async function postImpl(req: Request) {
         ok: true, rentalId: rental.id, manual: true,
         deliveryMode: mode, deliverySource: "MANUAL", isLifetime: lifetime,
         accountType: saleType,
-        message: paymentType === "CREDIT" ? "تم إرسال البيع الآجل للمدير للاعتماد." : paymentType === "WALLET" ? "تم الخصم من المحفظة والتسليم اليدوي بنجاح!" : "تم التسليم اليدوي بنجاح — انسخ البيانات وأرسلها للعميل الآن.",
+        message: paymentType === "CREDIT" ? "تم إرسال البيع الآجل للمدير للاعتماد." : paymentType === "WALLET" ? "تم الخصم من المحفظة والتسليم اليدوي بنجاح!" : "تم تسجيل الطلب اليدوي — بانتظار تأكيد المدير للسند.",
         customer: { name: customer.name, phone: customer.phone },
         platformName: platform.name, durationDays: days,
         endDate: neededEnd.toISOString(), paymentStatus,
         walletBalance: latestWalletBalance,
-        delivered: paymentType === "CREDIT" ? null : { email: manualEmail, password: manualPassword, profileName: manualProfileName, pin: manualPin, link: manualLink, code: manualCode, note: manualNote },
-        whatsappMessage: paymentType === "CREDIT" ? "" : message,
+        delivered: paymentType === "WALLET" ? { email: manualEmail, password: manualPassword, profileName: manualProfileName, pin: manualPin, link: manualLink, code: manualCode, note: manualNote } : null,
+        whatsappMessage: paymentType === "WALLET" ? message : "",
       });
     }
 

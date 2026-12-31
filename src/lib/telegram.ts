@@ -1,3 +1,4 @@
+import {RECEIPT_EVIDENCE_PREFIX,parseStoredEvidence,receiptCurrencyLabel,receiptOperationLabel} from "./receipt-validation";
 import { db } from "@/db";
 import { customers, paymentMethods, payments, platforms, rentals, settings } from "@/db/schema";
 import { and, eq, inArray, like, or, lt, asc, isNull } from "drizzle-orm";
@@ -251,6 +252,8 @@ export async function archivePaymentReceiptToTelegram(
     ? await db.select().from(paymentMethods).where(eq(paymentMethods.id, pay.paymentMethodId)).limit(1)
     : [];
 
+  const [evidenceRow]=await db.select({value:settings.value}).from(settings).where(eq(settings.key,RECEIPT_EVIDENCE_PREFIX+pay.id)).limit(1);
+  const evidence=evidenceRow?parseStoredEvidence(evidenceRow.value):null;
   const ext = imgData.mimeType === "image/png" ? "png" : imgData.mimeType === "image/webp" ? "webp" : "jpg";
   const dateStr = new Date().toLocaleString("en-GB", { timeZone: "Asia/Aden", hour12: false });
 
@@ -261,7 +264,10 @@ export async function archivePaymentReceiptToTelegram(
     `👤 العميل: ${cust?.name || "غير محدد"}`,
     `📱 الواتساب: ${cust?.phone || "—"}`,
     `🎬 المنصة: ${plat?.name || "—"}`,
-    `💰 المبلغ: ${Number(pay.amount || 0).toLocaleString("en-US")} ر.ي`,
+    `💰 سعر الاشتراك: ${Number(pay.amount || 0).toLocaleString("en-US")} ر.ي`,
+    evidence?.gross!=null?`🧾 مبلغ السند: ${evidence.gross.toLocaleString("en-US")} ${receiptCurrencyLabel(evidence.currency)}`:null,
+    evidence?.net!=null?`الصافي: ${evidence.net.toLocaleString("en-US")} ر.ي • العمولة: ${evidence.fee} ر.ي`:null,
+    evidence&&evidence.operation!=="UNKNOWN"?`نوع العملية: ${receiptOperationLabel(evidence.operation)}`:null,
     `🏦 البنك: ${bank?.name || "—"}`,
     `🔢 رقم العملية: ${pay.transactionRef || "—"}`,
     confirmedBy ? `✅ اعتمد بواسطة: ${confirmedBy}` : null,

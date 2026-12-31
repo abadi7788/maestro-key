@@ -1,4 +1,5 @@
 "use client";
+import { assessReceipt, normalizeEvidence, receiptCurrencyLabel, type ReceiptCurrency, type ReceiptOperation } from "@/lib/receipt-validation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
@@ -65,7 +66,9 @@ export default function SaleForm() {
   const fileRef = useRef<HTMLInputElement>(null);
   const scanSequence=useRef(0);
   const scanController=useRef<AbortController|null>(null);
-  const scanFilledAmount=useRef(false);
+  const [receiptAmount,setReceiptAmount]=useState("");
+  const [receiptCurrency,setReceiptCurrency]=useState<ReceiptCurrency>("UNKNOWN");
+  const [receiptOperation,setReceiptOperation]=useState<ReceiptOperation>("UNKNOWN");
   useEffect(()=>()=>{scanSequence.current++;scanController.current?.abort()},[]);
   useEffect(()=>{if(paymentType!=="RECEIPT"){scanSequence.current++;scanController.current?.abort();scanController.current=null;setScan("idle");setScanNote("");}},[paymentType]);
   const submittingRef = useRef(false);
@@ -169,6 +172,9 @@ export default function SaleForm() {
   const emailRequired = isEmailMode || (isInstant && !!plat?.requiresCustomerEmail);
 
   if (!meta) return <Spinner text="جارٍ تجهيز نقطة البيع…" />;
+  const evidence=normalizeEvidence({currency:receiptCurrency,gross:receiptAmount.trim()?Number(receiptAmount):null,operation:receiptOperation});
+  const bankName=meta.paymentMethods?.find((b:any)=>b.id===bankId)?.name||"";
+  const receiptAssessment=evidence?assessReceipt(Number(amount||0),bankName,evidence):null;
 
   function stopReceiptScan() {
     scanSequence.current++;
@@ -182,7 +188,7 @@ export default function SaleForm() {
     const seq=scanSequence.current;
     const controller=new AbortController();scanController.current=controller;
     setErr("");setRef("");
-    if(scanFilledAmount.current){setAmount("");scanFilledAmount.current=false;}
+    setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");
     setScan("reading");setScanNote("جارٍ قراءة السند محلياً…");
     try {
       const dataUrl=await fileToDataUrl(file);
@@ -192,9 +198,11 @@ export default function SaleForm() {
       const d=await scanReceiptLocally(file,(meta?.paymentMethods||[]).map((x:any)=>({id:x.id,name:x.name})),{signal:controller.signal,onProgress:n=>{if(seq===scanSequence.current)setScanNote("جارٍ قراءة السند: "+n+"%")}});
       if(seq!==scanSequence.current)return;
       if(d.transactionRef)setRef(d.transactionRef);
-      if(d.amount&&Number.isSafeInteger(d.amount)){setAmount(String(d.amount));scanFilledAmount.current=true;}
+      if(d.amount&&Number.isFinite(d.amount))setReceiptAmount(String(d.amount));
+      if(d.currency)setReceiptCurrency(d.currency);
+      if(d.operation)setReceiptOperation(d.operation);
       if(d.bankId)setBankId(Number(d.bankId));
-      const parts=[d.bankName&&`البنك: ${d.bankName}`,d.transactionRef&&`رقم العملية: ${d.transactionRef}`,d.amount&&`المبلغ: ${d.amount.toLocaleString("ar-YE")} ر.ي`].filter(Boolean);
+      const parts=[d.bankName&&`البنك: ${d.bankName}`,d.transactionRef&&`رقم العملية: ${d.transactionRef}`,d.amount&&`مبلغ السند: ${d.amount.toLocaleString("ar-YE")} ${receiptCurrencyLabel(d.currency||"UNKNOWN")}`].filter(Boolean);
       setScan(parts.length?"ok":"fail");
       setScanNote(parts.length?"تم استخراج: "+parts.join(" • ")+" — راجع البيانات قبل التأكيد":"لم تُقرأ البيانات بوضوح — أكملها يدوياً.");
     } catch (e:any) {
@@ -225,6 +233,9 @@ export default function SaleForm() {
       if(scan==="reading")return setErr("انتظر قراءة السند أو اختر الإدخال اليدوي");
       if (!bankId || !ref.trim()) return setErr("اختر البنك وأدخل رقم العملية");
       if (!receipt) return setErr("📸 إرفاق صورة السند إلزامي قبل سحب الاشتراك");
+      if(!Number.isSafeInteger(numericAmount)||numericAmount<=0)return setErr("حدد سعر الاشتراك بالريال اليمني");
+      if(!evidence)return setErr("مبلغ السند أو عملته غير صالح");
+      if(receiptAssessment?.status==="SHORT")return setErr("المبلغ ناقص "+receiptAssessment.shortage+" ريال يمني");
     }
 
     if (emailRequired && !customerEmail.trim()) return setErr("هذا الاشتراك يتطلب إيميل العميل للتفعيل — اطلبه من العميل وأدخله");
@@ -267,6 +278,7 @@ export default function SaleForm() {
           transactionRef: paymentType === "WALLET" ? `WALLET-${Date.now().toString().slice(-6)}` : paymentType === "CREDIT" ? "" : ref.trim(),
           amount: numericAmount,
           receiptImageData: paymentType === "WALLET" || paymentType === "CREDIT" ? null : receipt,
+          receiptEvidence: paymentType==="RECEIPT"?evidence:undefined,
           mode: effectiveForceNew ? "NEW" : "AUTO",
           accountType,
           accountId: deliverySource === "AUTO" && selectedAccountId > 0 && !renewalActive ? selectedAccountId : undefined,
@@ -302,7 +314,7 @@ export default function SaleForm() {
   }
 
   function reset() {
-    stopReceiptScan();scanFilledAmount.current=false;
+    stopReceiptScan();setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");
     setResult(null); setPhone(""); setName(""); setLookup(null); setRef(""); setReceipt(""); 
     setForceNew(false); setSelectedAccountId(0); setSelectedProfileId(0); setRenewalMode("SAME"); setCustomerEmail(""); setCustomerExtra(""); setDeliverySource("AUTO");
     setManualEmail(""); setManualPassword(""); setManualLink(""); setManualCode(""); setManualNote(""); 
@@ -938,7 +950,7 @@ export default function SaleForm() {
             </div>
           </div>
           <div>
-            <label className="label">💵 السعر (ريال يمني)</label>
+            <label className="label">💵 سعر الاشتراك (ريال يمني)</label>
             <input className="field" inputMode="numeric" placeholder="المبلغ" value={amount} onChange={(e) => setAmount(e.target.value.replace(/\D/g, ""))} />
           </div>
         </div>
@@ -1055,7 +1067,7 @@ export default function SaleForm() {
                           {scan === "reading" ? "جارٍ القراءة…" : "تم إرفاق السند ✓"}
                         </span>
                       </div>
-                      <button type="button" onClick={() => { stopReceiptScan();setReceipt("");setRef("");if(scanFilledAmount.current){setAmount("");scanFilledAmount.current=false;}setScan("idle");setScanNote("");if(fileRef.current)fileRef.current.value=""; }}
+                      <button type="button" onClick={() => { stopReceiptScan();setReceipt("");setRef("");setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");setScan("idle");setScanNote("");if(fileRef.current)fileRef.current.value=""; }}
                         className="absolute left-2 top-2 rounded-full bg-red-500 p-1.5 text-white shadow-lg transition hover:scale-110">
                         <Trash2 size={15} />
                       </button>
@@ -1093,6 +1105,19 @@ export default function SaleForm() {
                 </div>
               </div>
 
+              {receipt&&<div className="space-y-3 rounded-2xl border border-white/10 bg-white/[.03] p-3">
+                <div className="font-black text-sm text-white">بيانات السند المقروءة</div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div><label className="label" htmlFor="receipt-gross">مبلغ السند</label><input id="receipt-gross" className="field" type="number" min="0.01" step="0.01" inputMode="decimal" placeholder="المبلغ الظاهر" value={receiptAmount} onChange={e=>setReceiptAmount(e.target.value)}/></div>
+                  <div><label className="label" htmlFor="receipt-currency">العملة</label><select id="receipt-currency" className="field" value={receiptCurrency} onChange={e=>setReceiptCurrency(e.target.value as ReceiptCurrency)}><option value="UNKNOWN">غير مؤكدة</option><option value="YER">يمني (YER)</option><option value="SAR">سعودي (SAR)</option></select></div>
+                </div>
+                <div><label className="label" htmlFor="receipt-op">نوع العملية</label><select className="field" id="receipt-op" value={receiptOperation} onChange={e=>setReceiptOperation(e.target.value as ReceiptOperation)}><option value="UNKNOWN">غير محدد</option><option value="TRANSFER">حوالة / تحويل</option><option value="DEPOSIT">إيداع</option></select></div>
+                {receiptAssessment?.net!==null&&receiptAssessment?.net!==undefined&&<div className="grid grid-cols-2 gap-2 text-xs text-slate-300"><span>سعر الاشتراك: {Number(amount||0).toLocaleString("ar-YE")} ريال</span><span>عمولة: {receiptAssessment.fee?.toLocaleString("ar-YE")} ريال</span><span className="font-black col-span-2 text-white">الصافي بعد العمولة: {receiptAssessment.net.toLocaleString("ar-YE")} ريال</span></div>}
+                {receiptAssessment?.status==="SHORT"&&<p role="alert" className="rounded-xl bg-red-500/10 p-2 text-sm font-black text-red-300">المبلغ ناقص {receiptAssessment.shortage?.toLocaleString("ar-YE")} ريال — لا يمكن إرسال هذا السند.</p>}
+                {receiptAssessment?.status==="SUFFICIENT"&&<p className="text-xs font-bold text-emerald-300">المبلغ يكفي، بانتظار اعتماد المدير.</p>}
+                {receiptAssessment?.status==="REVIEW"&&<p className="text-xs text-amber-300">{receiptCurrency==="SAR"?"سند سعودي: يراجع المدير القيمة المقابلة، ولا تُحوّل تلقائياً إلى اليمني.":"قراءة غير مكتملة — المدير يراجع المبلغ والعملة."}</p>}
+              </div>}
+
               {scan !== "idle" && (
                 <div className={`pop-in rounded-xl border px-4 py-3 text-xs font-bold ${
                   scan === "reading" ? "border-[#b9d7ff] bg-[#eaf3ff] text-[#174ea6]"
@@ -1126,7 +1151,7 @@ export default function SaleForm() {
 
       {/* Submit button */}
       <div className="relative overflow-hidden rounded-2xl bg-gradient-to-l from-[#0a1224] via-[#050914] to-[#0b1226] p-2">
-        <button onClick={submit} disabled={busy}
+        <button onClick={submit} disabled={busy || (paymentType==="RECEIPT" && receiptAssessment?.status==="SHORT")}
           className="relative flex w-full items-center justify-center gap-3 rounded-[14px] bg-gradient-to-l from-[#63a8ff] to-[#2f7bff] px-6 py-5 text-lg font-black text-white shadow-[0_8px_28px_rgba(255,255,255,.15)] transition hover:brightness-110 active:scale-[.99] disabled:opacity-60 disabled:cursor-not-allowed">
           {busy ? <Loader2 size={22} className="animate-spin text-white" /> : <ShoppingCart size={22} className="text-white" />}
           <span>

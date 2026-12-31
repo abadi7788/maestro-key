@@ -1,3 +1,4 @@
+import { RECEIPT_EVIDENCE_PREFIX } from "@/lib/receipt-validation";
 import { creditNeedsApproval, firstInstallmentRef, isFirstInstallment } from "@/lib/credit-contract";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, revokeCard, revokeCardsForAccount, revokeCardsForCustomer, revokeCardsForProfile } from "@/lib/smart-card-guard";
@@ -490,6 +491,7 @@ async function postImpl(req: Request) {
         // clear only the link to the deleted rental and record the original rent ID in the audit log.
         const detached = await tx.update(walletTransactions).set({ rentalId: null })
           .where(eq(walletTransactions.rentalId, rentalId)).returning({ id: walletTransactions.id });
+        if(linkedPays.length)await tx.delete(settings).where(inArray(settings.key,linkedPays.map(p=>RECEIPT_EVIDENCE_PREFIX+p.id)));
         await tx.delete(payments).where(eq(payments.rentalId, rentalId));
         await tx.delete(whatsappLogs).where(eq(whatsappLogs.rentalId, rentalId));
         await tx.delete(rentals).where(eq(rentals.id, rentalId));

@@ -1,8 +1,9 @@
+import { RECEIPT_EVIDENCE_PREFIX,parseStoredEvidence } from "@/lib/receipt-validation";
 import { creditNeedsApproval, isFirstInstallment } from "@/lib/credit-contract";
 import { hasPermission } from "@/lib/permissions";
 import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
-import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles } from "@/db/schema";
+import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles, settings } from "@/db/schema";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
@@ -87,12 +88,16 @@ export async function GET(req: Request) {
         : Promise.resolve([]),
     ]);
 
+    const evidenceKeys=isAdminRole(user.role)?pays.filter(p=>p.hasReceipt).map(p=>RECEIPT_EVIDENCE_PREFIX+p.id):[];
+    const evidenceRows=evidenceKeys.length?await db.select({key:settings.key,value:settings.value}).from(settings).where(inArray(settings.key,evidenceKeys)):[];
+    const receiptEvidenceMap=new Map(evidenceRows.map(r=>[r.key,parseStoredEvidence(r.value)]));
     const profMap = new Map(profs.map((p) => [p.id, p.profileNo]));
     const paysByRental = new Map<number, any[]>();
     for (const p of pays) {
       const item = {
         ...p,
         creditNeedsApproval: creditNeedsApproval(p), firstInstallment: isFirstInstallment(p),
+        receiptAssessment: receiptEvidenceMap.get(RECEIPT_EVIDENCE_PREFIX+p.id)??null,
         bankName: p.isCredit ? "بيع آجل" : (p.bankName || (p.transactionRef?.startsWith("WALLET-") ? "المحفظة" : "غير محدد")),
         hasReceipt: Boolean(p.hasReceipt),
         receiptArchived: Boolean(p.receiptArchived),

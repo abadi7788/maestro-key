@@ -12,7 +12,7 @@ const customerBranch = manage.slice(manage.indexOf('    if (action === "deleteCu
 const eq = (column, value) => (r) => r[column] === value;
 const and = (...terms) => (r) => terms.every((t) => t(r));
 const inArray = (column, values) => (r) => values.includes(r[column]);
-const tableNames = ["customers","rentals","payments","whatsappLogs","walletTransactions","walletBalances","profiles","accounts","auditLogs"];
+const tableNames = ["customers","rentals","payments","whatsappLogs","walletTransactions","walletBalances","profiles","accounts","auditLogs","settings"];
 const tables = Object.fromEntries(tableNames.map((name) => [name, new Proxy({name}, { get: (o, k) => k === "name" ? o.name : k })]));
 
 function fixture() {
@@ -26,6 +26,7 @@ function fixture() {
     profiles: [{id:30,currentRentalId:10,isOccupied:true,status:"SOLD",customerName:"fixture",endDate:"future"}],
     accounts: [{id:40,deliveryKind:"CREDENTIALS",type:"PROFILE",status:"RENTED"}],
     auditLogs: [],
+    settings:[{id:70,key:"receipt_evidence_20",value:"synthetic"},{id:71,key:"receipt_evidence_21",value:"other receipt"},{id:72,key:"unrelated",value:"keep"}],
   };
 }
 function setup(initial = fixture(), { failAudit = false, failRevoke = false, role = "ADMIN" } = {}) {
@@ -77,7 +78,7 @@ function setup(initial = fixture(), { failAudit = false, failRevoke = false, rol
   };
   const db=dbFor(()=>records,(v)=>{records=v;});
   const common = {
-    db,eq,and,inArray,...tables,
+    db,eq,and,inArray,...tables,RECEIPT_EVIDENCE_PREFIX:"receipt_evidence_",
     user:{id:1,username:"fixture",role},admin:{id:1,username:"fixture"},
     now:new Date(),isAdminRole:(r)=>r==="ADMIN",jsonError:(error,status)=>({error,status}),
     revokeCard:async(id)=>{if(failRevoke)throw {status:503,error:"revocation failure"};revoked.push(id)},
@@ -115,6 +116,7 @@ test("confirmed rental delete clears FK while preserving balances/ledger and unr
   const r=s.records();
   assert.deepEqual(r.rentals.map(x=>x.id),[11]);
   assert.deepEqual(r.payments.map(x=>x.id),[21]);
+  assert.deepEqual(r.settings.map(x=>x.key),["receipt_evidence_21","unrelated"]);
   assert.deepEqual(r.walletTransactions,[{...fixture().walletTransactions[0],rentalId:null},fixture().walletTransactions[1]]);
   assert.deepEqual(r.walletBalances,fixture().walletBalances);
   assert.match(r.auditLogs.find(x=>x.action==="RENTAL_HARD_DELETED").details,/60/);

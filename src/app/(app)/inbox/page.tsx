@@ -1,4 +1,5 @@
 "use client";
+import ReceiptAssessmentSummary from "@/components/ReceiptAssessmentSummary";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
@@ -397,6 +398,7 @@ export default function InboxPage() {
               <div className="min-w-[180px] flex-1">
                 <span className="font-extrabold">{p.rental.customerName}</span> — {p.rental.platformName}
                 <div className="text-[13px] font-semibold text-slate-500">🏦 {p.bankName} • <span dir="ltr" className="font-mono">{p.transactionRef}</span> • باع: {p.rental.sellerName}</div>
+                <ReceiptAssessmentSummary assessment={p.receiptAssessment} price={p.amount}/>
               </div>
               <ReceiptButton paymentId={p.id} />
               <button disabled={busy} onClick={() => act({ action: "confirmPayment", paymentId: p.id }, "تم تأكيد السند")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white"><Check size={14} /> تأكيد</button>
