@@ -1,0 +1,181 @@
+.screen {
+  /* Use the original logo file. Only the surrounding lights are drawn in CSS/SVG. */
+  --emblem-size: min(clamp(148px, 44.5vw, 320px), 37vh);
+  position: relative;
+  display: grid;
+  min-height: 100vh;
+  min-height: 100dvh;
+  width: 100%;
+  place-items: center;
+  overflow: hidden;
+  isolation: isolate;
+  text-align: center;
+  background:
+    radial-gradient(ellipse at 6% 8%, rgb(0 54 197 / 23%), transparent 29%),
+    radial-gradient(ellipse at 97% 89%, rgb(143 11 31 / 24%), transparent 32%),
+    radial-gradient(ellipse at 50% 43%, rgb(10 24 73 / 35%), transparent 49%),
+    #020515;
+}
+
+.cornerLights {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.content {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  padding: 20px;
+  transform: translateY(-1.1dvh);
+}
+
+.emblem {
+  position: relative;
+  isolation: isolate;
+  width: var(--emblem-size);
+  aspect-ratio: 1;
+}
+
+.logo {
+  position: relative;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 50%;
+  filter:
+    drop-shadow(-5px 0 10px rgb(0 105 255 / 36%))
+    drop-shadow(5px 0 10px rgb(252 29 46 / 32%));
+}
+
+/* The luminous outer ring breathes while the original logo stays still. */
+.halo {
+  position: absolute;
+  inset: -17%;
+  border-radius: 50%;
+  background:
+    conic-gradient(from 0deg, #fb193c 0deg, #e11938 43deg, transparent 98deg,
+      transparent 166deg, #085bff 205deg, #05a6ff 243deg, #0756ce 290deg, transparent 342deg, #fb193c);
+  mask: radial-gradient(farthest-side, transparent calc(100% - 1.8px), #000 calc(100% - 1px));
+  filter: drop-shadow(0 0 8px #0959ff);
+  opacity: .76;
+  animation: ringGlow 2.6s ease-in-out infinite;
+}
+
+.emblem::before {
+  position: absolute;
+  z-index: -1;
+  inset: -23%;
+  content: "";
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse at 12% 48%, rgb(0 81 255 / 24%), transparent 56%),
+    radial-gradient(ellipse at 87% 24%, rgb(255 0 51 / 17%), transparent 55%);
+  filter: blur(13px);
+  animation: ringGlow 2.6s ease-in-out infinite;
+}
+
+.reflection {
+  position: absolute;
+  z-index: 0;
+  left: 50%;
+  bottom: -4%;
+  width: 101%;
+  height: 3px;
+  transform: translateX(-50%);
+  border-radius: 100%;
+  background: linear-gradient(90deg, transparent, #045cff, #32e9ff, #f5b5ef, #ff2142, transparent);
+  box-shadow: -14px 0 13px 4px rgb(10 101 255 / 34%), 14px 0 13px 4px rgb(255 22 58 / 32%);
+  filter: blur(1.4px);
+  animation: ringGlow 2.6s ease-in-out infinite;
+}
+
+.status {
+  position: relative;
+  margin-top: clamp(26px, 4.4vh, 52px);
+  color: #f9faff;
+}
+
+.title {
+  margin: 0;
+  font-size: clamp(20px, 5.2vw, 33px);
+  font-weight: 850;
+  line-height: 1.5;
+  white-space: nowrap;
+  text-shadow: 0 2px 18px rgb(174 187 255 / 18%);
+}
+
+.dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(13px, 3.25vw, 24px);
+  margin-top: clamp(15px, 3vh, 30px);
+}
+
+.dot {
+  display: block;
+  width: clamp(9px, 2.1vw, 14px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #00c8ff;
+  box-shadow: 0 0 7px #00b8ff, 0 0 17px #0070ff;
+  animation: dotGlow 1.55s ease-in-out infinite;
+}
+
+.dot:nth-child(2) {
+  background: #f1faff;
+  box-shadow: 0 0 7px #d6f5ff, 0 0 17px #2584ff;
+  animation-delay: .24s;
+}
+
+.dot:nth-child(3) {
+  background: #ff354b;
+  box-shadow: 0 0 7px #ff1a39, 0 0 17px #ff2540;
+  animation-delay: .48s;
+}
+
+.hint {
+  position: absolute;
+  top: calc(100% + 15px);
+  inset-inline: -24px;
+  margin: 0;
+  color: #97a8bf;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+@keyframes dotGlow {
+  0%, 65%, 100% { opacity: .5; transform: scale(.85); }
+  28% { opacity: 1; transform: scale(1.18); }
+}
+
+@keyframes ringGlow {
+  0%, 100% { opacity: .62; }
+  50% { opacity: 1; }
+}
+
+@media (min-width: 700px) and (max-aspect-ratio: 3/4) {
+  .screen { --emblem-size: min(44.5vw, 37vh, 400px); }
+  .title { font-size: clamp(24px, 5.2vw, 48px); }
+}
+
+@media (max-height: 470px) {
+  .content { padding: 12px; transform: none; }
+  .status { margin-top: 15px; }
+  .dots { margin-top: 10px; }
+  .hint { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .halo, .emblem::before, .reflection, .dot { animation: none; opacity: 1; }
+}
