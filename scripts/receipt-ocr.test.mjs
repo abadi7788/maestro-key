@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseReceiptText } from "../src/lib/receipt-ocr-parser.ts";
+import { parseReceiptText, mergeReceiptReads } from "../src/lib/receipt-ocr-parser.ts";
 
 const banks = [{id: 1, name:"بنك الكريمي"}, {id: 2, name:"ون كاش"}, {id:3,name:"محفظة جيب"}];
 
@@ -39,3 +39,20 @@ test("unrelated balances, discounts, expenses and excessive value rejected",()=>
 
 test("Kuraimi reversed amount label and transaction type",()=>{const d=parseReceiptText("33,100.00 YER المبلغ\nرقم المرجع FT12345678\nFund Transfer - Other Customer\nنوع العملية",banks);assert.equal(d.amount,33100);assert.equal(d.currency,"YER");assert.equal(d.operation,"TRANSFER");assert.equal(d.transactionRef,"FT12345678")});
 test("SAR decimal, with a separate fee, is not interpreted as YER",()=>{const d=parseReceiptText("Amount: 12.50 SAR\nFee: 1.00 SAR\nCash Deposit",banks);assert.equal(d.amount,12.5);assert.equal(d.currency,"SAR");assert.equal(d.operation,"DEPOSIT")});
+
+test("recovers a unique currency amount when Arabic label is lost but transfer context remains",()=>{
+  const d=parseReceiptText("33,100.00 YER المبلف\nFund Transfer - Other Customer\nReference No: FT12345678",banks);
+  assert.equal(d.amount,33100);assert.equal(d.currency,"YER");assert.equal(d.operation,"TRANSFER");
+  assert.equal(parseReceiptText("3,50 YER\nFund Transfer - Other Customer",banks).amount,undefined);
+  assert.equal(parseReceiptText("7,000 YER\n8,000 YER\nFund Transfer - Other Customer",banks).amount,undefined);
+  assert.equal(parseReceiptText("Balance: 50,000 YER\nFee: 100 YER\nFund Transfer - Other Customer",banks).amount,undefined);
+  assert.equal(parseReceiptText("33,100 YER",banks).amount,undefined);
+});
+test("native and enlarged reads retain a valid amount even when another pass only reads the reference",()=>{
+  let merged=mergeReceiptReads([{amount:33100,currency:"YER",operation:"TRANSFER"},{transactionRef:"FT12345678",currency:"YER"}],banks);
+  assert.equal(merged.amount,33100);assert.equal(merged.currency,"YER");assert.equal(merged.transactionRef,"FT12345678");
+  merged=mergeReceiptReads([{amount:33100,currency:"YER"},{amount:33000,currency:"YER"}],banks);
+  assert.equal(merged.amount,undefined);
+  merged=mergeReceiptReads([{amount:33100,currency:"YER"},{amount:33100,currency:"SAR"}],banks);
+  assert.equal(merged.amount,undefined);assert.equal(merged.currency,undefined);
+});

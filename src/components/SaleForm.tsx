@@ -1,5 +1,5 @@
 "use client";
-import { assessReceipt, normalizeEvidence, receiptCurrencyLabel, type ReceiptCurrency, type ReceiptOperation } from "@/lib/receipt-validation";
+import { assessReceipt, normalizeEvidence, receiptCurrencyLabel, receiptOperationLabel, type ReceiptCurrency, type ReceiptOperation } from "@/lib/receipt-validation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
@@ -66,6 +66,8 @@ export default function SaleForm() {
   const fileRef = useRef<HTMLInputElement>(null);
   const scanSequence=useRef(0);
   const scanController=useRef<AbortController|null>(null);
+  const receiptSource=useRef<File|null>(null);
+  const [receiptCorrection,setReceiptCorrection]=useState(false);
   const [receiptAmount,setReceiptAmount]=useState("");
   const [receiptCurrency,setReceiptCurrency]=useState<ReceiptCurrency>("UNKNOWN");
   const [receiptOperation,setReceiptOperation]=useState<ReceiptOperation>("UNKNOWN");
@@ -184,7 +186,7 @@ export default function SaleForm() {
   async function onFile(file: File | undefined) {
     if (!file) return;
     if (!file.type.startsWith("image/")) { setErr("الملف يجب أن يكون صورة سند"); return; }
-    stopReceiptScan();
+    stopReceiptScan();receiptSource.current=file;setReceiptCorrection(false);
     const seq=scanSequence.current;
     const controller=new AbortController();scanController.current=controller;
     setErr("");setRef("");
@@ -202,9 +204,9 @@ export default function SaleForm() {
       if(d.currency)setReceiptCurrency(d.currency);
       if(d.operation)setReceiptOperation(d.operation);
       if(d.bankId)setBankId(Number(d.bankId));
-      const parts=[d.bankName&&`البنك: ${d.bankName}`,d.transactionRef&&`رقم العملية: ${d.transactionRef}`,d.amount&&`مبلغ السند: ${d.amount.toLocaleString("ar-YE")} ${receiptCurrencyLabel(d.currency||"UNKNOWN")}`].filter(Boolean);
-      setScan(parts.length?"ok":"fail");
-      setScanNote(parts.length?"تم استخراج: "+parts.join(" • ")+" — راجع البيانات قبل التأكيد":"لم تُقرأ البيانات بوضوح — أكملها يدوياً.");
+      const complete=Boolean(d.amount&&d.currency&&d.currency!=="UNKNOWN"&&d.transactionRef);
+      setScan(complete?"ok":"fail");
+      setScanNote(complete?"تمت القراءة تلقائياً — راجع البيانات قبل التأكيد.":!d.amount?"لم تُقرأ قيمة السند بوضوح، أعد القراءة أو صححها.":!d.currency||d.currency==="UNKNOWN"?"العملة غير مؤكدة — راجعها.":"رقم الحوالة غير مكتمل — راجعه.");
     } catch (e:any) {
       if(seq!==scanSequence.current)return;
       setScan("fail");setScanNote(e.message||"تعذر قراءة السند — أكمل البيانات يدوياً");
@@ -314,7 +316,7 @@ export default function SaleForm() {
   }
 
   function reset() {
-    stopReceiptScan();setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");
+    stopReceiptScan();receiptSource.current=null;setReceiptCorrection(false);setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");
     setResult(null); setPhone(""); setName(""); setLookup(null); setRef(""); setReceipt(""); 
     setForceNew(false); setSelectedAccountId(0); setSelectedProfileId(0); setRenewalMode("SAME"); setCustomerEmail(""); setCustomerExtra(""); setDeliverySource("AUTO");
     setManualEmail(""); setManualPassword(""); setManualLink(""); setManualCode(""); setManualNote(""); 
@@ -1067,7 +1069,7 @@ export default function SaleForm() {
                           {scan === "reading" ? "جارٍ القراءة…" : "تم إرفاق السند ✓"}
                         </span>
                       </div>
-                      <button type="button" onClick={() => { stopReceiptScan();setReceipt("");setRef("");setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");setScan("idle");setScanNote("");if(fileRef.current)fileRef.current.value=""; }}
+                      <button type="button" onClick={() => { stopReceiptScan();receiptSource.current=null;setReceiptCorrection(false);setReceipt("");setRef("");setReceiptAmount("");setReceiptCurrency("UNKNOWN");setReceiptOperation("UNKNOWN");setScan("idle");setScanNote("");if(fileRef.current)fileRef.current.value=""; }}
                         className="absolute left-2 top-2 rounded-full bg-red-500 p-1.5 text-white shadow-lg transition hover:scale-110">
                         <Trash2 size={15} />
                       </button>
@@ -1105,34 +1107,37 @@ export default function SaleForm() {
                 </div>
               </div>
 
-              {receipt&&<div className="space-y-3 rounded-2xl border border-white/10 bg-white/[.03] p-3">
-                <div className="font-black text-sm text-white">بيانات السند المقروءة</div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div><label className="label" htmlFor="receipt-gross">مبلغ السند</label><input id="receipt-gross" className="field" type="number" min="0.01" step="0.01" inputMode="decimal" placeholder="المبلغ الظاهر" value={receiptAmount} onChange={e=>setReceiptAmount(e.target.value)}/></div>
-                  <div><label className="label" htmlFor="receipt-currency">العملة</label><select id="receipt-currency" className="field" value={receiptCurrency} onChange={e=>setReceiptCurrency(e.target.value as ReceiptCurrency)}><option value="UNKNOWN">غير مؤكدة</option><option value="YER">يمني (YER)</option><option value="SAR">سعودي (SAR)</option></select></div>
+              {receipt&&<div className="rounded-2xl border border-white/10 bg-white/[.03] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-400">قراءة السند تلقائياً</span>
+                  {scan==="reading"?<Loader2 size={16} className="animate-spin text-blue-300"/>:<span className="text-xs text-slate-400">{receiptOperation!=="UNKNOWN"?receiptOperationLabel(receiptOperation):""}</span>}
                 </div>
-                <div><label className="label" htmlFor="receipt-op">نوع العملية</label><select className="field" id="receipt-op" value={receiptOperation} onChange={e=>setReceiptOperation(e.target.value as ReceiptOperation)}><option value="UNKNOWN">غير محدد</option><option value="TRANSFER">حوالة / تحويل</option><option value="DEPOSIT">إيداع</option></select></div>
-                {receiptAssessment?.net!==null&&receiptAssessment?.net!==undefined&&<div className="grid grid-cols-2 gap-2 text-xs text-slate-300"><span>سعر الاشتراك: {Number(amount||0).toLocaleString("ar-YE")} ريال</span><span>عمولة: {receiptAssessment.fee?.toLocaleString("ar-YE")} ريال</span><span className="font-black col-span-2 text-white">الصافي بعد العمولة: {receiptAssessment.net.toLocaleString("ar-YE")} ريال</span></div>}
-                {receiptAssessment?.status==="SHORT"&&<p role="alert" className="rounded-xl bg-red-500/10 p-2 text-sm font-black text-red-300">المبلغ ناقص {receiptAssessment.shortage?.toLocaleString("ar-YE")} ريال — لا يمكن إرسال هذا السند.</p>}
-                {receiptAssessment?.status==="SUFFICIENT"&&<p className="text-xs font-bold text-emerald-300">المبلغ يكفي، بانتظار اعتماد المدير.</p>}
-                {receiptAssessment?.status==="REVIEW"&&<p className="text-xs text-amber-300">{receiptCurrency==="SAR"?"سند سعودي: يراجع المدير القيمة المقابلة، ولا تُحوّل تلقائياً إلى اليمني.":"قراءة غير مكتملة — المدير يراجع المبلغ والعملة."}</p>}
-              </div>}
-
-              {scan !== "idle" && (
-                <div className={`pop-in rounded-xl border px-4 py-3 text-xs font-bold ${
-                  scan === "reading" ? "border-[#b9d7ff] bg-[#eaf3ff] text-[#174ea6]"
-                  : scan === "ok" ? "border-[#bfe7d0] bg-[#e6f8ee] text-[#0f7a4e]"
-                  : "border-[#ffe1b0] bg-[#fff2dc] text-[#a76400]"
-                }`}>
-                  <div className="flex items-start gap-2">
-                    {scan === "reading" && <Loader2 size={14} className="mt-0.5 animate-spin" />}
-                    {scan === "ok" && <CheckCircle2 size={14} className="mt-0.5" />}
-                    {scan === "fail" && <XCircle size={14} className="mt-0.5" />}
-                    <span>{scanNote}</span>
-                    {scan==="reading"&&receipt&&<button type="button" className="mr-auto underline" onClick={()=>{stopReceiptScan();setScan("fail");setScanNote("أكمل بيانات السند يدوياً.");}}>إدخال يدوي</button>}
+                {scan==="reading"?<div className="flex items-center justify-between gap-2"><p className="text-sm text-slate-300">{scanNote}</p><button type="button" className="text-xs text-blue-300 underline" onClick={()=>{stopReceiptScan();setScan("fail");setScanNote("أكمل بيانات السند يدوياً.");setReceiptCorrection(true);}}>إدخال يدوي</button></div>:<>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <strong className="text-lg font-black text-white">{evidence?.gross!=null?evidence.gross.toLocaleString("ar-YE"):"المبلغ غير مقروء"}</strong>
+                    <span className="rounded-full bg-blue-500/10 px-2 py-1 text-xs font-bold text-blue-300">{receiptCurrencyLabel(receiptCurrency)}</span>
                   </div>
-                </div>
-              )}
+                  {receiptAssessment?.net!=null&&<div className="flex flex-wrap justify-between gap-1 text-xs text-slate-300"><span>العمولة: {receiptAssessment.fee?.toLocaleString("ar-YE")} ريال</span><strong className="text-white">الصافي: {receiptAssessment.net.toLocaleString("ar-YE")} ريال</strong></div>}
+                  {receiptAssessment?.status==="SHORT"&&<p role="alert" className="rounded-lg bg-red-500/10 p-2 text-sm font-black text-red-300">المبلغ ناقص {receiptAssessment.shortage?.toLocaleString("ar-YE")} ريال — لا يمكن إرسال السند.</p>}
+                  {receiptAssessment?.status==="SUFFICIENT"&&<p className="text-xs font-bold text-emerald-300">المبلغ يكفي — بانتظار اعتماد المدير.</p>}
+                  {receiptAssessment?.status==="REVIEW"&&<p className="text-xs text-amber-300">{receiptCurrency==="SAR"?"سند سعودي — مراجعة المدير.":scanNote||"المبلغ أو العملة غير مؤكدين — مراجعة المدير."}</p>}
+                  {scan==="fail"&&receiptAssessment?.status==="SUFFICIENT"&&!ref.trim()&&<p className="text-xs text-amber-300">{scanNote}</p>}
+                  <div className="flex items-center gap-4 text-xs">
+                    {receiptSource.current&&scan==="fail"&&<button type="button" className="text-blue-300 font-bold underline" onClick={()=>{const f=receiptSource.current;if(f)void onFile(f);}}>إعادة القراءة</button>}
+                    <button type="button" className="text-slate-400 underline" onClick={()=>setReceiptCorrection(v=>!v)}>{receiptCorrection?"إخفاء التصحيح":"تصحيح القراءة"}</button>
+                  </div>
+                  {receiptCorrection&&<div className="space-y-2 border-t border-white/10 pt-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div><label className="label" htmlFor="receipt-gross">مبلغ السند</label><input id="receipt-gross" className="field" type="number" min="0.01" step="0.01" inputMode="decimal" placeholder="المبلغ الظاهر" value={receiptAmount} onChange={e=>setReceiptAmount(e.target.value)}/></div>
+                      <div><label className="label" htmlFor="receipt-currency">العملة</label><select id="receipt-currency" className="field" value={receiptCurrency} onChange={e=>setReceiptCurrency(e.target.value as ReceiptCurrency)}><option value="UNKNOWN">غير مؤكدة</option><option value="YER">يمني (YER)</option><option value="SAR">سعودي (SAR)</option></select></div>
+                    </div>
+                    <div><label className="label" htmlFor="receipt-op">نوع العملية</label><select className="field" id="receipt-op" value={receiptOperation} onChange={e=>setReceiptOperation(e.target.value as ReceiptOperation)}><option value="UNKNOWN">غير محدد</option><option value="TRANSFER">حوالة / تحويل</option><option value="DEPOSIT">إيداع</option></select></div>
+                  </div>}
+                </>}
+              </div>}
+              {!receipt&&scan==="reading"&&<p className="text-sm text-slate-400">{scanNote}</p>}
+              {!receipt&&scan==="fail"&&<p className="text-xs text-amber-300">{scanNote}</p>}
+
             </>
           )}
         </div>

@@ -69,6 +69,31 @@ function findLabelled<T>(lines: string[], label: RegExp, parse: (value: string) 
   return candidates.size === 1 ? [...candidates][0] : undefined;
 }
 
+// A transfer screenshot can lose the Arabic label during OCR while retaining a
+// clearly printed amount + currency. Only use this fallback on receipt-like text
+// and when exactly one unambiguous monetary value survives.
+function findCurrencyAmount(lines:string[]) {
+  const matches=new Set<string>();
+  const currencyToken="(?:YER|SAR|ريال\\s*يمني|ريال\\s*سعودي)";
+  const numberToken="(?:[0-9]+(?:[,٬][0-9]{3})*(?:[.٫][0-9]{1,2})?)";
+  const suffix=new RegExp("(?<![0-9,٬.٫/−-])("+numberToken+")\\s*("+currencyToken+")(?![a-z0-9])","gi");
+  const prefix=new RegExp("("+currencyToken+")\\s*("+numberToken+")(?![a-z0-9,٬.٫/])","gi");
+  for(const line of lines){
+    if(AMBIGUOUS_MONEY.test(line)||OTHER_CURRENCY.test(line)||[...line.matchAll(REF_LABEL)].length)continue;
+    for(const m of line.matchAll(suffix)){
+      if(/[0-9,٬.٫/−-]\s*$/.test(line.slice(0,m.index)))continue;
+      const c=currencyOf(m[2]);if(c==="UNKNOWN")continue;
+      const candidate=parseAmount(m[1]+" "+m[2],c);if(candidate)matches.add(candidate);
+    }
+    for(const m of line.matchAll(prefix)){
+      if(/^\s*[0-9,٬.٫/]/.test(line.slice((m.index??0)+m[0].length)))continue;
+      const c=currencyOf(m[1]);if(c==="UNKNOWN")continue;
+      const candidate=parseAmount(m[2]+" "+m[1],c);if(candidate)matches.add(candidate);
+    }
+  }
+  return matches.size===1?[...matches][0]:undefined;
+}
+
 const BANK_ALIASES = [
   ["الكريمي", "kuraimi", "al kuraimi", "alkuraimi", "kuraimi bank"],
   ["القطيبي", "qutaibi", "al qutaibi", "alqutaibi", "qutaibi bank"],
@@ -105,11 +130,33 @@ export function parseReceiptText(text: string, banks: ReceiptBank[]): ReceiptSca
   const lines = digits(text).split(/\r?\n/).map(line => line.replace(/^[\s|│¦]+|[\s|│¦]+$/g,"").trim()).filter(Boolean);
   const all=lines.join("\n");
   const fallback=currencyOf(all);
-  const candidate=findLabelled(lines,AMOUNT_LABEL,v=>parseAmount(v,fallback),AMBIGUOUS_MONEY);
-  const money=candidate?JSON.parse(candidate) as Pick<ReceiptScan,"amount"|"currency">:{};
+  const labelled=findLabelled(lines,AMOUNT_LABEL,v=>parseAmount(v,fallback),AMBIGUOUS_MONEY);
+  const reference=findLabelled(lines,REF_LABEL,parseRef);
   const operationText=all.toLowerCase();
   const transfer=/fund\s+transfer|(?:type|نوع\s+العمليه|نوع\s+العملية)\s*[:：-]?\s*(?:transfer|حواله|حوالة|تحويل)|تحويل\s+من\s+حساب/i.test(operationText);
   const deposit=/cash\s+deposit|(?:type|نوع\s+العمليه|نوع\s+العملية)\s*[:：-]?\s*(?:deposit|ايداع)|ايداع\s+نقدي/i.test(operationText);
   const operation:ReceiptOperation|undefined=transfer===deposit?undefined:transfer?"TRANSFER":"DEPOSIT";
-  return {...parseBank(all,banks),transactionRef:findLabelled(lines,REF_LABEL,parseRef),...money,currency:money.currency??(fallback==="UNKNOWN"?undefined:fallback),operation};
+  const amountLabels=lines.filter(line=>!AMBIGUOUS_MONEY.test(line)&&[...line.matchAll(AMOUNT_LABEL)].length>0).length;
+  const candidate=labelled??((reference||operation)&&amountLabels<2?findCurrencyAmount(lines):undefined);
+  const money=candidate?JSON.parse(candidate) as Pick<ReceiptScan,"amount"|"currency">:{};
+  return {...parseBank(all,banks),transactionRef:reference,...money,currency:money.currency??(fallback==="UNKNOWN"?undefined:fallback),operation};
+}
+
+
+// Reconcile independent OCR passes without guessing when two explicit values disagree.
+export function mergeReceiptReads(reads:ReceiptScan[],banks:ReceiptBank[]):ReceiptScan {
+  const unique=<T>(values:(T|undefined)[])=>{
+    const set=new Set(values.filter((v):v is T=>v!==undefined));
+    return set.size===1?[...set][0]:undefined;
+  };
+  const amount=unique(reads.map(r=>r.amount));
+  const moneyReads=reads.filter(r=>r.amount!==undefined);
+  const amountConflict=new Set(moneyReads.map(r=>r.amount)).size>1;
+  const currencyReads=(moneyReads.length?moneyReads:reads).map(r=>r.currency==="UNKNOWN"?undefined:r.currency);
+  const currency=unique(currencyReads);
+  const currencyConflict=new Set(currencyReads.filter(Boolean)).size>1;
+  const bankId=unique(reads.map(r=>r.bankId));
+  return {transactionRef:unique(reads.map(r=>r.transactionRef)),amount:amountConflict||currencyConflict?undefined:amount,
+    currency:currencyConflict?undefined:currency,operation:unique(reads.map(r=>r.operation)),
+    bankId,bankName:banks.find(b=>b.id===bankId)?.name};
 }
