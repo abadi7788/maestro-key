@@ -1350,7 +1350,7 @@ const FULL_SYNC_TABLES: SyncTableSpec[] = [
     ],
     hasId: true,
   },
-  { table: "customers", pk: "id", uniqueKeys: [["phone"]], columns: ["id", "name", "phone", "notes", "created_at"], hasId: true },
+  { table: "customers", pk: "id", uniqueKeys: [["phone"]], columns: ["id", "name", "phone", "notes", "deleted_at", "created_at"], hasId: true },
   {
     table: "accounts",
     pk: "id",
@@ -1435,6 +1435,7 @@ const FULL_SYNC_TABLES: SyncTableSpec[] = [
       "manual_note",
       "refunded_at",
       "refund_reason",
+      "deleted_at",
       "created_at",
       "updated_at",
     ],

@@ -408,3 +408,7 @@ FROM information_schema.tables
 WHERE table_schema = 'public'
   AND table_type = 'BASE TABLE'
   AND table_name IN ('accounts', 'alerts', 'audit_logs', 'customers', 'email_codes', 'payment_methods', 'payments', 'platforms', 'profiles', 'push_subscriptions', 'rentals', 'settings', 'users', 'wallet_balances', 'wallet_transactions', 'whatsapp_logs');
+
+-- Customer and subscription Trash (archive without cascading deletes)
+ALTER TABLE "customers" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;
+ALTER TABLE "rentals" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;

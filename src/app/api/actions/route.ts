@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings, walletTransactions, auditLogs } from "@/db/schema";
-import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, isNotNull, ne, or, sql } from "drizzle-orm";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
@@ -39,6 +39,34 @@ export async function POST(req: Request) {
       if (!canConfirmOrders) return jsonError("لا تملك صلاحية مراجعة وتأكيد طلبات التفعيل", 403);
     }
 
+    // Archived rentals are read-only until restored. Financial reports may still read them.
+    if (["editRental", "rollbackRental", "freeProfile", "activateRental", "cancelAndRefundToWallet", "sendWhatsapp", "compensateReplacement"].includes(action)) {
+      const [target] = await db.select({ deletedAt: rentals.deletedAt }).from(rentals).where(eq(rentals.id, Number(b.rentalId))).limit(1);
+      if (target?.deletedAt) return jsonError("الاشتراك في سلة المحذوفات؛ استعده أولاً.", 409);
+    }
+    if (["confirmPayment", "rejectPayment"].includes(action)) {
+      const [target] = await db.select({ deletedAt: rentals.deletedAt }).from(payments)
+        .innerJoin(rentals, eq(payments.rentalId, rentals.id)).where(eq(payments.id, Number(b.paymentId))).limit(1);
+      if (target?.deletedAt) return jsonError("السند مرتبط باشتراك في سلة المحذوفات؛ استعد الاشتراك أولاً.", 409);
+    }
+
+    if (["confirmPasswordChange", "restoreAccount"].includes(action)) {
+      const [held] = await db.select({ id: rentals.id }).from(rentals).where(and(
+        eq(rentals.accountId, Number(b.accountId)), isNotNull(rentals.deletedAt),
+        inArray(rentals.status, ["ACTIVE", "ENDED", "COMPLETED"])
+      )).limit(1);
+      if (held) return jsonError("المخزون مرتبط باشتراك في سلة المحذوفات؛ استعد الاشتراك أو احذفه نهائياً أولاً.", 409);
+    }
+    if (action === "restoreProfile") {
+      const profileId = Number(b.profileId);
+      const [profile] = await db.select({ currentRentalId: profiles.currentRentalId }).from(profiles).where(eq(profiles.id, profileId)).limit(1);
+      const [held] = await db.select({ id: rentals.id }).from(rentals).where(and(
+        or(eq(rentals.profileId, profileId), profile?.currentRentalId ? eq(rentals.id, profile.currentRentalId) : undefined),
+        isNotNull(rentals.deletedAt), inArray(rentals.status, ["ACTIVE", "ENDED", "COMPLETED"])
+      )).limit(1);
+      if (held) return jsonError("البروفايل محجوز لاشتراك في سلة المحذوفات؛ استعد الاشتراك أو احذفه نهائياً أولاً.", 409);
+    }
+
     // ---------- Reveal password / license (audited) ----------
     if (action === "revealPassword") {
       const [acc] = await db.select().from(accounts).where(eq(accounts.id, Number(b.accountId))).limit(1);
@@ -70,7 +98,7 @@ export async function POST(req: Request) {
     // ---------- Mark all inbox as read & reset badge ----------
     if (action === "markAllInboxRead") {
       // 1. إغلاق الاشتراكات المنتهية التي لم تعد بحاجة لإجراء معلق
-      const endedList = await db.select().from(rentals).where(eq(rentals.status, "ENDED"));
+      const endedList = await db.select().from(rentals).where(and(eq(rentals.status, "ENDED"), isNull(rentals.deletedAt)));
       for (const r of endedList) {
         await db.update(rentals).set({ status: "CLOSED", updatedAt: now }).where(eq(rentals.id, r.id));
         if (r.profileId) {
@@ -83,7 +111,7 @@ export async function POST(req: Request) {
 
       // 2. تحديث حالة تنبيهات الاقتراب من الانتهاء كمراجعة
       await db.update(rentals).set({ whatsappAlertSent: true, whatsappAlertSentAt: now }).where(
-        and(eq(rentals.status, "ACTIVE"), eq(rentals.whatsappAlertSent, false))
+        and(eq(rentals.status, "ACTIVE"), eq(rentals.whatsappAlertSent, false), isNull(rentals.deletedAt))
       );
 
       // 3. حفظ تاريخ المراجعة في الإعدادات
@@ -230,6 +258,9 @@ export async function POST(req: Request) {
       if (customerName || customerPhone) {
         const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
         if (cust) {
+          if (cust.deletedAt && ((customerName && customerName !== cust.name) || (customerPhone && customerPhone !== cust.phone))) {
+            return jsonError("العميل في سلة المحذوفات؛ استعده قبل تعديل بياناته.", 409);
+          }
           // منع اصطدام الرقم المحدَّث (نظيف) بعميل آخر مسجَّل بصيغة قديمة (+…/00…)
           if (customerPhone && customerPhone !== cust.phone) {
             const dup = await db.select({ id: customers.id }).from(customers)
@@ -402,15 +433,40 @@ export async function POST(req: Request) {
       return Response.json({ ok: true, message: "تم استرجاع الاشتراك وتحرير الحساب/البروفايل في المخزون وتسوية السجل المالي بنجاح" });
     }
 
+    // ---------- Subscription Trash (admin only) ----------
+    if (action === "archiveRental" || action === "restoreRental") {
+      if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
+      const rentalId = Number(b.rentalId);
+      if (!Number.isSafeInteger(rentalId) || rentalId <= 0) return jsonError("رقم الاشتراك غير صالح", 400);
+      const archiving = action === "archiveRental";
+      const outcome = await db.transaction(async (tx) => {
+        const [rental] = await tx.select({ id: rentals.id, deletedAt: rentals.deletedAt }).from(rentals).where(eq(rentals.id, rentalId)).for("update");
+        if (!rental) return "missing";
+        if (archiving === Boolean(rental.deletedAt)) return "unchanged";
+        await tx.update(rentals).set({ deletedAt: archiving ? now : null }).where(eq(rentals.id, rentalId));
+        await tx.insert(auditLogs).values({
+          userId: user.id, username: user.username, action: archiving ? "SOFT_DELETE" : "RESTORE",
+          entityType: "rentals", entityId: rentalId,
+          details: archiving ? "نقل الاشتراك للمحذوفات دون تحرير المخزون أو تغيير السندات والأرصدة" : "استرجاع اشتراك من المحذوفات",
+        }).returning({ id: auditLogs.id });
+        return "ok";
+      });
+      if (outcome === "missing") return jsonError("الاشتراك غير موجود", 404);
+      return Response.json({ ok: true, archived: archiving });
+    }
+
     // ---------- Hard delete rental (admin only) ----------
     if (action === "hardDeleteRental") {
       if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
       const rentalId = Number(b.rentalId);
       if (!Number.isSafeInteger(rentalId) || rentalId <= 0) return jsonError("رقم الاشتراك غير صالح", 400);
 
+      if (b.confirmPermanentDelete !== true) return jsonError("يلزم تأكيد الحذف النهائي من سلة المحذوفات", 400);
+
       const result = await db.transaction(async (tx) => {
         const [rental] = await tx.select().from(rentals).where(eq(rentals.id, rentalId)).for("update");
         if (!rental) return null;
+        if (!rental.deletedAt) throw jsonError("انقل الاشتراك إلى سلة المحذوفات أولاً", 409);
 
         // Capture the receipt refs before deletion, but do not delete objects before the database commits.
         const linkedPays = await tx.select({ id: payments.id, amount: payments.amount, status: payments.status, receiptImageData: payments.receiptImageData }).from(payments).where(eq(payments.rentalId, rentalId));
@@ -427,7 +483,7 @@ export async function POST(req: Request) {
         if (rental.profileId) {
           const [profile] = await tx.select().from(profiles).where(eq(profiles.id, rental.profileId)).for("update");
           const [anotherRental] = await tx.select({ id: rentals.id }).from(rentals).where(
-            and(eq(rentals.profileId, rental.profileId), inArray(rentals.status, ["ACTIVE", "ENDED"]))
+            and(eq(rentals.profileId, rental.profileId), inArray(rentals.status, ["ACTIVE", "ENDED", "COMPLETED"]))
           ).limit(1);
           if (profile && !anotherRental && (profile.currentRentalId == null || profile.currentRentalId === rentalId)) {
             await tx.update(profiles).set({
@@ -629,36 +685,49 @@ export async function POST(req: Request) {
       return Response.json({ ok: true });
     }
     if (action === "permanentDelete") {
+      if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
+      if (b.confirmPermanentDelete !== true) return jsonError("يلزم تأكيد الحذف النهائي من سلة المحذوفات", 400);
       const accountId = Number(b.accountId);
-      const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
-      if (hasRentals.length) return jsonError("لا يمكن الحذف النهائي لحساب له سجل إيجارات — يبقى في المحذوفات حفاظاً على السجل المالي", 409);
-      await db.delete(profiles).where(eq(profiles.accountId, accountId));
-      await db.delete(accounts).where(eq(accounts.id, accountId));
-      await audit(user, "PERMANENT_DELETE", "accounts", accountId, "حذف نهائي من قاعدة البيانات");
+      const outcome = await db.transaction(async (tx) => {
+        const [account] = await tx.select({ id: accounts.id, isDeleted: accounts.isDeleted }).from(accounts).where(eq(accounts.id, accountId)).for("update");
+        if (!account) return "missing";
+        if (!account.isDeleted) return "notArchived";
+        const hasRentals = await tx.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
+        if (hasRentals.length) return "hasRentals";
+        await tx.delete(profiles).where(eq(profiles.accountId, accountId));
+        await tx.delete(accounts).where(eq(accounts.id, accountId));
+        await tx.insert(auditLogs).values({
+          userId: user.id, username: user.username, action: "PERMANENT_DELETE", entityType: "accounts", entityId: accountId, details: "حذف نهائي لحساب في السلة بلا اشتراكات",
+        }).returning({ id: auditLogs.id });
+        return "deleted";
+      });
+      if (outcome === "missing") return jsonError("الحساب غير موجود", 404);
+      if (outcome === "notArchived") return jsonError("انقل الحساب إلى سلة المحذوفات أولاً", 409);
+      if (outcome === "hasRentals") return jsonError("لا يمكن الحذف النهائي لحساب له سجل إيجارات — يبقى في المحذوفات حفاظاً على السجل المالي", 409);
       return Response.json({ ok: true });
     }
     if (action === "emptyTrash") {
-      const trashed = await db.select({ id: accounts.id, email: accounts.email }).from(accounts).where(eq(accounts.isDeleted, true));
+      if (!isAdminRole(user.role)) return jsonError("هذه الصلاحية للمدير فقط", 403);
+      if (b.confirmPermanentDelete !== true) return jsonError("يلزم تأكيد الحذف النهائي للحسابات من سلة المحذوفات", 400);
+      const trashed = await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.isDeleted, true));
       let deletedCount = 0;
       let keptCount = 0;
       for (const t of trashed) {
-        const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, t.id)).limit(1);
-        if (hasRentals.length) {
-          keptCount++;
-        } else {
-          await db.delete(profiles).where(eq(profiles.accountId, t.id));
-          await db.delete(accounts).where(eq(accounts.id, t.id));
-          deletedCount++;
-        }
+        const deleted = await db.transaction(async (tx) => {
+          const [account] = await tx.select({ id: accounts.id, isDeleted: accounts.isDeleted }).from(accounts).where(eq(accounts.id, t.id)).for("update");
+          if (!account?.isDeleted) return false;
+          const hasRentals = await tx.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, t.id)).limit(1);
+          if (hasRentals.length) return false;
+          await tx.delete(profiles).where(eq(profiles.accountId, t.id));
+          await tx.delete(accounts).where(eq(accounts.id, t.id));
+          return true;
+        });
+        if (deleted) deletedCount++; else keptCount++;
       }
-      await audit(user, "TRASH_EMPTIED", "accounts", null, `إفراغ السلة: مسح ${deletedCount} حساب نهائياً، وتم الإبقاء على ${keptCount} حساب لوجود سجل مالي`);
+      await audit(user, "TRASH_EMPTIED", "accounts", null, `إفراغ سلة الحسابات: مسح ${deletedCount} حساب نهائياً، وتم الإبقاء على ${keptCount} حساب`);
       return Response.json({
-        ok: true,
-        deletedCount,
-        keptCount,
-        message: keptCount > 0
-          ? `تم حذف ${deletedCount} حساب نهائياً. تم الإبقاء على ${keptCount} حساب لوجود سجلات إيجار مالية سابقة لها.`
-          : `تم إفراغ سلة المحذوفات بالكامل (حُذف ${deletedCount} حساب نهائياً).`
+        ok: true, deletedCount, keptCount,
+        message: `تم حذف ${deletedCount} حساب نهائياً وإبقاء ${keptCount} حساب. لم تُمس الاشتراكات أو العملاء.`,
       });
     }
     if (action === "restoreProfile") {
@@ -803,17 +872,9 @@ export async function POST(req: Request) {
       if (!acc.expiryDate || new Date(acc.expiryDate) >= new Date()) return jsonError("هذا الحساب لم ينتهِ بعد — لا يمكن حذفه كمُنتهٍ", 409);
       const active = await db.select({ id: rentals.id }).from(rentals).where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ACTIVE")));
       if (active.length) return jsonError("لا يمكن حذف حساب عليه اشتراكات نشطة — انتهِ أول", 409);
-      const hasRentals = await db.select({ id: rentals.id }).from(rentals).where(eq(rentals.accountId, accountId)).limit(1);
-      if (hasRentals.length) {
-        // Keep financial history: move to trash (soft delete)
-        await db.update(accounts).set({ isDeleted: true, deletedAt: new Date(), deletedReason: "حساب منتهي الصلاحية — حذفه المدير" }).where(eq(accounts.id, accountId));
-        await audit(user, "EXPIRED_TO_TRASH", "accounts", accountId, `نقل حساب منتهي (${acc.email}) للمحذوفات للحفاظ على سجله المالي`);
-        return Response.json({ ok: true, movedToTrash: true });
-      }
-      await db.delete(profiles).where(eq(profiles.accountId, accountId));
-      await db.delete(accounts).where(eq(accounts.id, accountId));
-      await audit(user, "EXPIRED_PERMANENT_DELETE", "accounts", accountId, `حذف نهائي لحساب منتهي الصلاحية (${acc.email}) بدون سجل إيجارات`);
-      return Response.json({ ok: true, deleted: true });
+      await db.update(accounts).set({ isDeleted: true, deletedAt: now, deletedReason: "حساب منتهي الصلاحية — نُقل للمحذوفات" }).where(eq(accounts.id, accountId));
+      await audit(user, "EXPIRED_TO_TRASH", "accounts", accountId, "نقل حساب منتهي للمحذوفات");
+      return Response.json({ ok: true, movedToTrash: true });
     }
 
     // ---------- Run daily job manually ----------

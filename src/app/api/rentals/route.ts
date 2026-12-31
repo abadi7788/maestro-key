@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles } from "@/db/schema";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
@@ -20,7 +20,7 @@ export async function GET(req: Request) {
     const limitRaw = Number(sp.get("limit"));
     const rowLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 300) : 300;
 
-    const conds = [];
+    const conds = [isNull(rentals.deletedAt)];
     if (view === "mine") conds.push(eq(rentals.createdBy, user.id));
     if (view === "all" && !isAdminRole(user.role)) conds.push(eq(rentals.createdBy, user.id));
     if (status) conds.push(eq(rentals.status, status));

@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts, whatsappLogs } from "@/db/schema";
-import { and, eq, ne, inArray } from "drizzle-orm";
+import { and, eq, ne, inArray, isNull } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { requireAdmin, audit, jsonError } from "@/lib/auth";
 import { cleanPhone, phoneVariants } from "@/lib/constants";
@@ -189,16 +189,17 @@ export async function POST(req: Request) {
       if (!name || !phone) return jsonError("اسم العميل ورقم هاتفه مطلوبان");
       if (!/^\d{7,15}$/.test(phone)) return jsonError("رقم الهاتف غير صالح (أرقام فقط، 7-15 خانة)");
       // البحث عن تكرار يشمل الأرقام القديمة المسجلة بصيغ +… أو 00…
-      const dup = await db.select({ id: customers.id }).from(customers)
+      const dup = await db.select({ id: customers.id, deletedAt: customers.deletedAt }).from(customers)
         .where(b.id
           ? and(inArray(customers.phone, phoneVariants(phone)), ne(customers.id, Number(b.id)))
           : inArray(customers.phone, phoneVariants(phone))).limit(1);
-      if (dup.length) return jsonError("يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
+      if (dup.length) return jsonError(dup[0].deletedAt ? "هذا الرقم لعميل في سلة المحذوفات. استعد العميل أولاً." : "يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
       if (b.id) {
-        await db.update(customers).set({ name, phone, notes: b.notes !== undefined ? String(b.notes) : undefined }).where(eq(customers.id, Number(b.id)));
+        const [updated] = await db.update(customers).set({ name, phone, notes: b.notes !== undefined ? String(b.notes) : undefined }).where(and(eq(customers.id, Number(b.id)), isNull(customers.deletedAt))).returning({ id: customers.id });
+        if (!updated) return jsonError("العميل غير موجود أو في سلة المحذوفات؛ استعده أولاً.", 409);
         await audit(admin, "CUSTOMER_UPDATED", "customers", Number(b.id), `${name} — ${phone}`);
       } else {
-        await db.insert(customers).values({ name, phone, notes: b.notes ? String(b.notes) : null });
+        await db.insert(customers).values({ name, phone, notes: b.notes ? String(b.notes) : null }).returning({ id: customers.id });
         await audit(admin, "CUSTOMER_CREATED", "customers", null, `${name} — ${phone}`);
       }
       return Response.json({ ok: true });
@@ -252,25 +253,47 @@ export async function POST(req: Request) {
       await audit(admin, "PLATFORM_DELETED", "platforms", id, `حذف المنصة ${plat?.name || id}`);
       return Response.json({ ok: true });
     }
-    if (action === "deleteCustomer") {
+    if (action === "deleteCustomer" || action === "restoreCustomer") {
       const id = Number(b.id);
       if (!Number.isSafeInteger(id) || id <= 0) return jsonError("رقم العميل غير صالح", 400);
+      const archiving = action === "deleteCustomer";
       const outcome = await db.transaction(async (tx) => {
-        const [customer] = await tx.select({ id: customers.id }).from(customers).where(eq(customers.id, id)).for("update");
+        const [customer] = await tx.select({ id: customers.id, deletedAt: customers.deletedAt }).from(customers).where(eq(customers.id, id)).for("update");
         if (!customer) return "missing";
+        if (archiving === Boolean(customer.deletedAt)) return "unchanged";
+        // The customer's subscriptions, receipts, messages and wallet history remain untouched.
+        await tx.update(customers).set({ deletedAt: archiving ? new Date() : null }).where(eq(customers.id, id));
+        await tx.insert(auditLogs).values({
+          userId: admin.id, username: admin.username, action: archiving ? "SOFT_DELETE" : "RESTORE",
+          entityType: "customers", entityId: id, details: archiving ? "نقل العميل للمحذوفات دون تغيير اشتراكاته" : "استرجاع عميل من المحذوفات",
+        }).returning({ id: auditLogs.id });
+        return "ok";
+      });
+      if (outcome === "missing") return jsonError("العميل غير موجود", 404);
+      return Response.json({ ok: true, archived: archiving });
+    }
+    if (action === "permanentDeleteCustomer") {
+      const id = Number(b.id);
+      if (!Number.isSafeInteger(id) || id <= 0) return jsonError("رقم العميل غير صالح", 400);
+      if (b.confirmPermanentDelete !== true) return jsonError("يلزم تأكيد الحذف النهائي من سلة المحذوفات", 400);
+      const outcome = await db.transaction(async (tx) => {
+        const [customer] = await tx.select({ id: customers.id, deletedAt: customers.deletedAt }).from(customers).where(eq(customers.id, id)).for("update");
+        if (!customer) return "missing";
+        if (!customer.deletedAt) return "notArchived";
         // Never cascade-delete a customer's subscription or financial history.
         const used = await tx.select({ id: rentals.id }).from(rentals).where(eq(rentals.customerId, id)).limit(1);
         if (used.length) return "subscriptions";
         await tx.update(whatsappLogs).set({ customerId: null }).where(eq(whatsappLogs.customerId, id));
         await tx.delete(customers).where(eq(customers.id, id));
         await tx.insert(auditLogs).values({
-          userId: admin.id, username: admin.username, action: "CUSTOMER_DELETED",
-          entityType: "customers", entityId: id, details: "حذف عميل بلا اشتراكات",
+          userId: admin.id, username: admin.username, action: "PERMANENT_DELETE",
+          entityType: "customers", entityId: id, details: "حذف نهائي لعميل في السلة بلا اشتراكات",
         }).returning({ id: auditLogs.id });
         return "deleted";
       });
       if (outcome === "missing") return jsonError("العميل غير موجود أو حُذف مسبقاً", 404);
-      if (outcome === "subscriptions") return jsonError("العميل مرتبط باشتراكات. لا يمكن حذفه قبل إزالة اشتراكاته من صفحة الاشتراكات؛ لن تُحذف تلقائياً.", 409);
+      if (outcome === "notArchived") return jsonError("انقل العميل إلى سلة المحذوفات أولاً", 409);
+      if (outcome === "subscriptions") return jsonError("العميل مرتبط باشتراكات (بما فيها المحذوفة ناعماً). لن تُحذف تلقائياً؛ راجع اشتراكاته أولاً.", 409);
       return Response.json({ ok: true });
     }
     if (action === "deleteAudit") {

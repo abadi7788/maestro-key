@@ -106,13 +106,17 @@ export default function SaleForm() {
   useEffect(() => {
     let clean = phone.replace(/\D/g, "");
     if (clean.startsWith("00")) clean = clean.slice(2);
-    if (clean.length < 7) { setLookup(null); return; }
+    setLookup(null);
+    if (clean.length < 7) { setLooking(false); return; }
     setLooking(true);
+    let cancelled = false;
     const t = setTimeout(async () => {
-      try { const d = await api(`/api/sales?phone=${encodeURIComponent(clean)}`); setLookup(d); if (d.customer) setName(d.customer.name); }
-      catch {} finally { setLooking(false); }
+      try {
+        const d = await api(`/api/sales?phone=${encodeURIComponent(clean)}`);
+        if (!cancelled) { setLookup(d); if (d.customer) setName(d.customer.name); }
+      } catch {} finally { if (!cancelled) setLooking(false); }
     }, 450);
-    return () => clearTimeout(t);
+    return () => { cancelled = true; clearTimeout(t); };
   }, [phone]);
 
   const renewable = useMemo(() => {
@@ -120,6 +124,7 @@ export default function SaleForm() {
     return lookup.rentals.find((r: any) => r.platformId === platformId && r.status === "ACTIVE")
       || lookup.rentals.find((r: any) => r.platformId === platformId && r.status === "ENDED") || null;
   }, [lookup, platformId]);
+  const archivedHeld = !!platformId && !renewable && !!lookup?.archivedHeldPlatformIds?.includes(platformId);
   // التصنيف الجديد: التصنيف نفسه لا يُجبر البيع أبداً على NEW — يُنشأ وضع تجديد صريح (SAME/MOVE)
   const renewalActive = !!renewable && deliverySource === "AUTO";
   // SAME فعّال فقط لاشتراك مرتبط بحساب (التسليم اليدوي بلا حساب يُجدَّد بإنشاء جديد مع اختيار يدوي)
@@ -187,6 +192,8 @@ export default function SaleForm() {
     const numericAmount = Number(amount || 0);
     if (!platformId) return setErr("اختر المنصة");
     if (phone.replace(/\D/g, "").length < 7) return setErr("أدخل رقم واتساب العميل");
+    if (lookup?.archivedCustomer) return setErr("هذا العميل في سلة المحذوفات؛ استعده أولاً.");
+    if (archivedHeld) return setErr("اشتراك العميل لهذه المنصة موجود في المحذوفات؛ استعده أولاً.");
     if (!lookup?.customer && !name.trim()) return setErr("أدخل اسم العميل الجديد");
 
     if (paymentType === "WALLET") {
@@ -773,7 +780,12 @@ export default function SaleForm() {
             {looking && <p className="mt-2 text-xs font-bold text-[#63a8ff]">جارٍ البحث عن الرقم وتصنيف العميل…</p>}
           </div>
 
-          {lookup?.customer ? (
+          {lookup?.archivedCustomer ? (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm font-bold text-amber-200">
+              رقم العميل موجود في سلة المحذوفات. اطلب من المدير استرجاع العميل قبل البيع أو التجديد؛ لا تنشئ عميلاً جديداً بنفس الرقم.
+              {isAdminSale && <Link href="/trash?tab=customers" className="mt-2 block underline">فتح سلة المحذوفات</Link>}
+            </div>
+          ) : lookup?.customer ? (
             <div className="pop-in overflow-hidden rounded-2xl border border-emerald-500/25 bg-gradient-to-br from-emerald-500/10 to-transparent">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/25 px-5 py-3">
                 <span className="text-[15px] font-black text-white">{lookup.customer.name}</span>
@@ -821,6 +833,11 @@ export default function SaleForm() {
               </div>
             </div>
           ) : null}
+
+          {archivedHeld && <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs font-bold text-amber-200">
+            اشتراك العميل لهذه المنصة موجود في المحذوفات وما زال يحجز المخزون. استعده أولاً قبل البيع أو التجديد.
+            {isAdminSale && <Link href="/trash?tab=rentals" className="mt-2 block underline">فتح سلة الاشتراكات</Link>}
+          </div>}
 
           {(emailRequired || (plat?.extraFieldLabel && !isLinkMode)) && (
             <div className="pop-in space-y-3 rounded-2xl border border-[#5ba2ff]/30 bg-gradient-to-br from-[#2c6dff]/10 to-transparent px-5 py-4">

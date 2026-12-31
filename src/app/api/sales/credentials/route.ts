@@ -29,6 +29,7 @@ export async function GET(req: Request) {
     const isOwner = rental.createdBy === user.id;
     const isAdmin = isAdminRole(user.role);
     if (!isOwner && !isAdmin) return jsonError("غير مصرح لك", 403);
+    if (rental.deletedAt) return jsonError("الاشتراك في سلة المحذوفات؛ استعده أولاً.", 409);
 
     const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
     const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);

@@ -89,6 +89,7 @@ const ENSURE_SCHEMA_STATEMENTS = [
     name VARCHAR(160) NOT NULL,
     phone VARCHAR(40) NOT NULL UNIQUE,
     notes TEXT,
+    deleted_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
   `CREATE TABLE IF NOT EXISTS accounts (
@@ -161,6 +162,7 @@ const ENSURE_SCHEMA_STATEMENTS = [
     manual_note TEXT,
     refunded_at TIMESTAMP,
     refund_reason TEXT,
+    deleted_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now(),
     updated_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
@@ -244,6 +246,8 @@ const ENSURE_SCHEMA_STATEMENTS = [
   `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'AVAILABLE'`,
   `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS sold_at TIMESTAMP`,
   `ALTER TABLE profiles ADD COLUMN IF NOT EXISTS sold_by INTEGER REFERENCES users(id)`,
+  `ALTER TABLE customers ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`,
+  `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMP`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS refund_reason TEXT`,
   `ALTER TABLE payments ALTER COLUMN payment_method_id DROP NOT NULL`,

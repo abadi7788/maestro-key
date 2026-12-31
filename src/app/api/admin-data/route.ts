@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, rentals, payments, customers, platforms, users, auditLogs, whatsappLogs, settings, paymentMethods, walletBalances } from "@/db/schema";
-import { and, count, desc, eq, notInArray } from "drizzle-orm";
+import { and, count, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { requireAdmin, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { runDailyJob } from "@/lib/engine";
@@ -18,13 +18,13 @@ export async function GET(req: Request) {
     if (view === "badge") {
       const [[pAct], [pPay], [nPw], [ended]] = await Promise.all([
         db.select({ c: count() }).from(rentals).where(
-          and(eq(rentals.activationStatus, "PENDING"), notInArray(rentals.status, ["REJECTED", "CLOSED"]))
+          and(eq(rentals.activationStatus, "PENDING"), notInArray(rentals.status, ["REJECTED", "CLOSED"]), isNull(rentals.deletedAt))
         ),
-        db.select({ c: count() }).from(payments).where(eq(payments.status, "PENDING")),
+        db.select({ c: count() }).from(payments).innerJoin(rentals, eq(payments.rentalId, rentals.id)).where(and(eq(payments.status, "PENDING"), isNull(rentals.deletedAt))),
         db.select({ c: count() }).from(accounts).where(
           and(eq(accounts.isDeleted, false), eq(accounts.status, "NEEDS_PASSWORD_CHANGE"))
         ),
-        db.select({ c: count() }).from(rentals).where(eq(rentals.status, "ENDED")),
+        db.select({ c: count() }).from(rentals).where(and(eq(rentals.status, "ENDED"), isNull(rentals.deletedAt))),
       ]);
       const pendingActivations = Number(pAct?.c || 0);
       const pendingPayments = Number(pPay?.c || 0);
@@ -56,6 +56,7 @@ export async function GET(req: Request) {
           createdAt: rentals.createdAt,
           createdBy: rentals.createdBy,
           activationStatus: rentals.activationStatus,
+          deletedAt: rentals.deletedAt,
         }).from(rentals),
         db.select({
           id: payments.id,
@@ -67,7 +68,7 @@ export async function GET(req: Request) {
           paymentMethodId: payments.paymentMethodId,
           transactionRef: payments.transactionRef,
         }).from(payments),
-        db.select({ c: count() }).from(customers),
+        db.select({ c: count() }).from(customers).where(isNull(customers.deletedAt)),
         db.select({
           id: users.id,
           name: users.displayName,
@@ -87,6 +88,7 @@ export async function GET(req: Request) {
           customerPhone: customers.phone,
           platformName: platforms.name,
           endDate: rentals.endDate,
+          rentalDeletedAt: rentals.deletedAt,
         }).from(payments)
           .innerJoin(rentals, eq(payments.rentalId, rentals.id))
           .innerJoin(customers, eq(rentals.customerId, customers.id))
@@ -109,13 +111,14 @@ export async function GET(req: Request) {
       const isWalletPay = (p: { transactionRef: string | null; paymentMethodId: number | null }) =>
         Boolean(p.transactionRef?.startsWith("WALLET-") || !p.paymentMethodId);
 
+      const archivedRentalIds = new Set(allRentals.filter((r) => r.deletedAt).map((r) => r.id));
       const todayPayments: typeof pays = [];
       for (const p of pays) {
         const amt = p.amount || 0;
         if (p.status === "CONFIRMED") revenueConfirmed += amt;
         else if (p.status === "PENDING") {
           revenuePending += amt;
-          pendingPaymentsCount++;
+          if (!archivedRentalIds.has(p.rentalId)) pendingPaymentsCount++;
         }
         if (p.status !== "REJECTED" && isToday(p.createdAt)) {
           todayPayments.push(p);
@@ -149,14 +152,14 @@ export async function GET(req: Request) {
 
       for (const r of allRentals) {
         rentalOwnerMap.set(r.id, r.createdBy);
-        if (r.status === "ACTIVE" && !r.isLifetime) {
+        if (!r.deletedAt && r.status === "ACTIVE" && !r.isLifetime) {
           activeRentals++;
           const diff = new Date(r.endDate).getTime() - now;
           if (diff >= 0 && diff <= 2 * 86400000) endingIn2Days++;
         }
         if (r.status === "COMPLETED" || r.isLifetime) completedDigitalSales++;
-        if (r.status === "ENDED") endedRentalsCount++;
-        if (r.activationStatus === "PENDING" && r.status !== "REJECTED" && r.status !== "CLOSED") pendingActivations++;
+        if (!r.deletedAt && r.status === "ENDED") endedRentalsCount++;
+        if (!r.deletedAt && r.activationStatus === "PENDING" && r.status !== "REJECTED" && r.status !== "CLOSED") pendingActivations++;
         if (isToday(r.createdAt)) todayRentals.push(r);
       }
 
@@ -226,7 +229,7 @@ export async function GET(req: Request) {
 
     if (view === "customers") {
       const [custs, rel, pays, logs] = await Promise.all([
-        db.select().from(customers).orderBy(desc(customers.createdAt)),
+        db.select().from(customers).where(isNull(customers.deletedAt)).orderBy(desc(customers.createdAt)),
         db.select({
           id: rentals.id,
           customerId: rentals.customerId,
@@ -240,6 +243,7 @@ export async function GET(req: Request) {
           accountEmail: accounts.email,
           whatsappAlertSent: rentals.whatsappAlertSent,
           activationStatus: rentals.activationStatus,
+          deletedAt: rentals.deletedAt,
         }).from(rentals)
           .innerJoin(platforms, eq(rentals.platformId, platforms.id))
           .leftJoin(accounts, eq(rentals.accountId, accounts.id))
@@ -286,6 +290,24 @@ export async function GET(req: Request) {
           whatsapp: waByCust.get(c.id) || [],
         })),
       });
+    }
+
+    if (view === "trash") {
+      const [trashedCustomers, trashedRentals] = await Promise.all([
+        db.select({
+          id: customers.id, name: customers.name, phone: customers.phone, deletedAt: customers.deletedAt,
+          rentalCount: sql<number>`(SELECT count(*)::int FROM rentals WHERE rentals.customer_id = customers.id)`,
+        }).from(customers).where(isNotNull(customers.deletedAt)).orderBy(desc(customers.deletedAt)),
+        db.select({
+          id: rentals.id, customerName: customers.name, customerPhone: customers.phone,
+          platformName: platforms.name, status: rentals.status, endDate: rentals.endDate, deletedAt: rentals.deletedAt,
+          paymentCount: sql<number>`(SELECT count(*)::int FROM payments WHERE payments.rental_id = rentals.id)`,
+        }).from(rentals)
+          .innerJoin(customers, eq(rentals.customerId, customers.id))
+          .innerJoin(platforms, eq(rentals.platformId, platforms.id))
+          .where(isNotNull(rentals.deletedAt)).orderBy(desc(rentals.deletedAt)),
+      ]);
+      return Response.json({ customers: trashedCustomers, rentals: trashedRentals });
     }
 
     if (view === "audit") {

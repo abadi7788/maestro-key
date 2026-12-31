@@ -482,6 +482,7 @@ export async function restoreBackupPayload(raw: any): Promise<{
           name,
           phone,
           notes: row.notes || null,
+          deletedAt: toDateOrNull(pick(row, "deletedAt", "deleted_at")),
           createdAt: toDateOrNow(pick(row, "createdAt", "created_at")),
         })
         .returning({ id: customers.id });
@@ -667,6 +668,7 @@ export async function restoreBackupPayload(raw: any): Promise<{
           manualNote: pick(row, "manualNote", "manual_note") || null,
           refundedAt: toDateOrNull(pick(row, "refundedAt", "refunded_at")),
           refundReason: pick(row, "refundReason", "refund_reason") || null,
+          deletedAt: toDateOrNull(pick(row, "deletedAt", "deleted_at")),
           createdAt,
           updatedAt: toDateOrNow(pick(row, "updatedAt", "updated_at")),
         })

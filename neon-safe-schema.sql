@@ -660,3 +660,7 @@ SELECT 'customers', count(*) FROM customers UNION ALL
 SELECT 'rentals', count(*) FROM rentals UNION ALL
 SELECT 'payments', count(*) FROM payments UNION ALL
 SELECT 'alerts', count(*) FROM alerts;
+
+-- Customer and subscription Trash (archive without cascading deletes)
+ALTER TABLE "customers" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;
+ALTER TABLE "rentals" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;

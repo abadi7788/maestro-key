@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, customers, rentals, payments, platforms, walletBalances, paymentMethods } from "@/db/schema";
-import { and, asc, desc, eq, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, isNotNull, lt, ne, or, sql } from "drizzle-orm";
 import { deductFromWallet, refundToWallet } from "@/lib/wallet";
 import { requireUser, audit, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
@@ -26,6 +26,7 @@ export async function GET(req: Request) {
     const [customer] = await db.select().from(customers)
       .where(inArray(customers.phone, phoneVariants(phone))).limit(1);
     if (!customer) return Response.json({ customer: null, rentals: [] });
+    if (customer.deletedAt) return Response.json({ customer: null, archivedCustomer: true, rentals: [], message: "هذا الرقم لعميل في سلة المحذوفات؛ استعده أولاً." });
     const rows = await db.select({
       id: rentals.id, platformId: rentals.platformId, status: rentals.status, rentalType: rentals.rentalType,
       startDate: rentals.startDate, endDate: rentals.endDate, durationDays: rentals.durationDays,
@@ -33,10 +34,13 @@ export async function GET(req: Request) {
       profileNo: profiles.profileNo, accountId: rentals.accountId,
     }).from(rentals).innerJoin(platforms, eq(rentals.platformId, platforms.id)).leftJoin(accounts, eq(rentals.accountId, accounts.id))
       .leftJoin(profiles, eq(rentals.profileId, profiles.id))
-      .where(eq(rentals.customerId, customer.id)).orderBy(desc(rentals.createdAt)).limit(20);
+      .where(and(eq(rentals.customerId, customer.id), isNull(rentals.deletedAt))).orderBy(desc(rentals.createdAt)).limit(20);
     const orderCount = rows.length;
     const tag = orderCount >= 3 ? "VIP" : orderCount >= 1 ? "ACTIVE" : "NEW";
-    return Response.json({ customer, rentals: rows, orderCount, tag });
+    const archivedHeld = await db.select({ platformId: rentals.platformId }).from(rentals).where(and(
+      eq(rentals.customerId, customer.id), isNotNull(rentals.deletedAt), inArray(rentals.status, ["ACTIVE", "ENDED"])
+    ));
+    return Response.json({ customer, rentals: rows, orderCount, tag, archivedHeldPlatformIds: [...new Set(archivedHeld.map((r) => r.platformId))] });
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
 }
 
@@ -102,6 +106,24 @@ export async function POST(req: Request) {
     if (!platformId) return jsonError("اختر المنصة أولاً");
     if (!Number.isFinite(amount) || amount <= 0) return jsonError("أدخل سعر الاشتراك يدوياً");
     if (customerPhone.length < 7) return jsonError("أدخل رقم واتساب العميل بشكل صحيح");
+
+    // A trashed customer retains the original phone, so no duplicate customer or sale is created.
+    const [existingCustomer] = await db.select({ deletedAt: customers.deletedAt }).from(customers)
+      .where(inArray(customers.phone, phoneVariants(customerPhone))).limit(1);
+    if (existingCustomer?.deletedAt) return jsonError("هذا العميل في سلة المحذوفات؛ استعده أولاً قبل البيع أو التجديد.", 409);
+
+    {
+      const [archivedRenewal] = await db.select({ id: rentals.id }).from(rentals)
+        .innerJoin(customers, eq(rentals.customerId, customers.id))
+        .where(and(inArray(customers.phone, phoneVariants(customerPhone)), eq(rentals.platformId, platformId),
+          isNotNull(rentals.deletedAt), inArray(rentals.status, ["ACTIVE", "ENDED"]))).limit(1);
+      // Do not silently sell a duplicate while an old subscription for this platform is still held in Trash.
+      const [activeRenewal] = archivedRenewal ? await db.select({ id: rentals.id }).from(rentals)
+        .innerJoin(customers, eq(rentals.customerId, customers.id))
+        .where(and(inArray(customers.phone, phoneVariants(customerPhone)), eq(rentals.platformId, platformId),
+          isNull(rentals.deletedAt), inArray(rentals.status, ["ACTIVE", "ENDED"]))).limit(1) : [];
+      if (archivedRenewal && !activeRenewal) return jsonError("يوجد اشتراك سابق لهذه المنصة ما زال محجوزاً في سلة المحذوفات. استعده أولاً قبل البيع أو التجديد.", 409);
+    }
 
     // ---------- صلاحيات طرق البيع لكل موظف (المدير لا يُقيَّد) ----------
     if (!isAdminRole(user.role)) {
@@ -216,6 +238,13 @@ export async function POST(req: Request) {
 
     let [customer] = await db.select().from(customers)
       .where(inArray(customers.phone, phoneVariants(customerPhone))).limit(1);
+    if (customer?.deletedAt) {
+      if (walletDeducted && chargedUserId) {
+        await refundToWallet({ userId: chargedUserId, amount: chargedAmount, note: "استرجاع: العميل في سلة المحذوفات" });
+        walletDeducted = false;
+      }
+      return jsonError("هذا العميل في سلة المحذوفات؛ استعده أولاً قبل البيع أو التجديد.", 409);
+    }
     if (!customer) {
       if (!customerName) {
         if (walletDeducted && chargedUserId) await refundToWallet(chargedUserId, chargedAmount, "استرجاع: اسم العميل مفقود");
@@ -424,7 +453,7 @@ export async function POST(req: Request) {
     // ---------- Renewal path ----------
     if (!forceNew) {
       const candidates = await db.select().from(rentals)
-        .where(and(eq(rentals.customerId, customer.id), eq(rentals.platformId, platformId)))
+        .where(and(eq(rentals.customerId, customer.id), eq(rentals.platformId, platformId), isNull(rentals.deletedAt)))
         .orderBy(desc(rentals.createdAt));
       const renewable = candidates.find((r) => r.status === "ACTIVE") || candidates.find((r) => r.status === "ENDED");
 

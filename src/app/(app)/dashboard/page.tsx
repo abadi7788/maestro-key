@@ -178,17 +178,17 @@ export default function DashboardPage() {
                         <td className="p-3 text-slate-400">{fmtDate(c.createdAt)}</td>
                         <td className="p-3">
                           <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2.5 py-1 text-[11px] font-black text-amber-300">
-                            بانتظار السداد / تأكيد المدير
+                            {c.rentalDeletedAt ? "في سلة المحذوفات • بانتظار السداد" : "بانتظار السداد / تأكيد المدير"}
                           </span>
                         </td>
                         <td className="p-3">
-                          <button
+                          {c.rentalDeletedAt ? <span className="text-xs font-bold text-amber-300">استعد الاشتراك أولاً من السلة</span> : <button
                             onClick={() => confirmCreditSale(c.id)}
                             disabled={creditBusy === c.id}
                             className="rounded-xl bg-emerald-600 px-3 py-2 text-[11px] font-black text-white transition hover:bg-emerald-500 disabled:opacity-60"
                           >
                             {creditBusy === c.id ? "جارِ الاعتماد..." : "تأكيد السداد / الاعتماد"}
-                          </button>
+                          </button>}
                         </td>
                       </tr>
                     ))}

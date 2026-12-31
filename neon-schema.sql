@@ -216,3 +216,7 @@ COMMIT;
 --  مدير النظام + المنصات + البنوك + الإعدادات.
 --  ثم سجّل دخولك كمدير عبر: دخول الأدمن → إرسال كود إلى بريدك.
 -- ============================================================
+
+-- Customer and subscription Trash (archive without cascading deletes)
+ALTER TABLE "customers" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;
+ALTER TABLE "rentals" ADD COLUMN IF NOT EXISTS "deleted_at" timestamp;

@@ -122,6 +122,8 @@ export const customers = pgTable("customers", {
   name: varchar("name", { length: 160 }).notNull(),
   phone: varchar("phone", { length: 40 }).notNull().unique(),
   notes: text("notes"),
+  /** Null = active list; otherwise the record is retained in Trash. */
+  deletedAt: timestamp("deleted_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -161,6 +163,8 @@ export const rentals = pgTable("rentals", {
   manualNote: text("manual_note"),
   refundedAt: timestamp("refunded_at"),
   refundReason: text("refund_reason"),
+  /** Null = active list; otherwise the record is retained in Trash. */
+  deletedAt: timestamp("deleted_at"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 }, (t) => [index("rentals_customer_idx").on(t.customerId), index("rentals_status_idx").on(t.status), index("rentals_account_idx").on(t.accountId)]);

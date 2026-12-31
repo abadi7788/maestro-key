@@ -1,6 +1,6 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, customers, platforms, settings, whatsappLogs } from "@/db/schema";
-import { and, eq, lt, inArray, isNotNull, or } from "drizzle-orm";
+import { and, eq, lt, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import { renderTemplate, formatDate, addDays } from "./constants";
 
 export async function getSetting(key: string, fallback = "") {
@@ -59,7 +59,7 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
     const ended = await db
       .update(rentals)
       .set({ status: "ENDED", updatedAt: now })
-      .where(and(eq(rentals.status, "ACTIVE"), eq(rentals.isLifetime, false), lt(rentals.endDate, now)))
+      .where(and(eq(rentals.status, "ACTIVE"), eq(rentals.isLifetime, false), lt(rentals.endDate, now), isNull(rentals.deletedAt)))
       .returning({ id: rentals.id, accountId: rentals.accountId });
 
     endedCount = ended.length;
@@ -80,7 +80,7 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
       const windowEnd = addDays(now, 2);
       const [soon, tpl] = await Promise.all([
         db.select().from(rentals).where(
-          and(eq(rentals.status, "ACTIVE"), eq(rentals.isLifetime, false), eq(rentals.whatsappAlertSent, false))
+          and(eq(rentals.status, "ACTIVE"), eq(rentals.isLifetime, false), eq(rentals.whatsappAlertSent, false), isNull(rentals.deletedAt))
         ),
         getSetting("whatsapp_expiry_template", "مرحباً {{name}}، اشتراكك في {{platform}} ينتهي {{end_date}}."),
       ]);

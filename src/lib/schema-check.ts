@@ -77,6 +77,7 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     name VARCHAR(160) NOT NULL,
     phone VARCHAR(40) NOT NULL UNIQUE,
     notes TEXT,
+    deleted_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
   `CREATE TABLE IF NOT EXISTS accounts (
@@ -151,6 +152,7 @@ const CREATE_TABLE_STATEMENTS: string[] = [
     manual_note TEXT,
     refunded_at TIMESTAMP,
     refund_reason TEXT,
+    deleted_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT now(),
     updated_at TIMESTAMP NOT NULL DEFAULT now()
   )`,
@@ -334,6 +336,8 @@ const UPGRADE_STATEMENTS: string[] = [
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS manual_link TEXT`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS manual_code_encrypted TEXT`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS manual_note TEXT`,
+  `ALTER TABLE customers ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`,
+  `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS refunded_at TIMESTAMP`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS refund_reason TEXT`,
   `ALTER TABLE rentals ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT now()`,
@@ -387,7 +391,7 @@ const UPGRADE_STATEMENTS: string[] = [
   `UPDATE platforms SET delivery_mode = 'ON_DEMAND_EMAIL' WHERE delivery_mode = 'ON_DEMAND'`,
 ];
 
-const SCHEMA_META_VERSION = 5;
+const SCHEMA_META_VERSION = 6;
 
 const HA_QUEUE_DDL = `CREATE TABLE IF NOT EXISTS _ha_sync_queue (
   id SERIAL PRIMARY KEY,
@@ -469,24 +473,40 @@ export async function ensureSchemaOnPool(
   const label = options?.label || "DB";
   const run = (async () => {
     if (!options?.force && !options?.skipFastMeta) {
+      // Version 6 only adds nullable Trash timestamps. Existing version-5 databases
+      // must not rerun historical inventory status backfills on every release.
+      let installedVersion: number | null = null;
       try {
         const fastCheck = await targetPool.query(
-          `SELECT version FROM _schema_meta WHERE version = $1 LIMIT 1`,
-          [SCHEMA_META_VERSION]
+          `SELECT version FROM _schema_meta WHERE version IN ($1, $2) ORDER BY version DESC LIMIT 1`,
+          [SCHEMA_META_VERSION, SCHEMA_META_VERSION - 1]
         );
-        if (fastCheck.rows?.length) {
-          // Ensure _ha_sync_queue exists without re-running all DDL
-          await targetPool.query(HA_QUEUE_DDL).catch(() => {});
-          await targetPool
-            .query(
-              `UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE AND sql_text ~ '\\$[0-9]+' AND (params_json IS NULL OR params_json = '' OR params_json = '[]')`
-            )
-            .catch(() => {});
-          globalForSchema.__maestroPoolSchemaSynced!.add(targetPool);
-          return;
+        if (fastCheck.rows?.length) installedVersion = Number(fastCheck.rows[0].version);
+      } catch (err: any) {
+        if (err?.code !== "42P01") throw err;
+        // An initialized schema may not have a meta table yet.
+      }
+      if (installedVersion !== null) {
+        for (const table of ["customers", "rentals"] as const) {
+          try {
+            await targetPool.query(`SELECT deleted_at FROM public."${table}" LIMIT 0`);
+          } catch (err: any) {
+            if (err?.code !== "42703") throw err;
+            await targetPool.query(`ALTER TABLE public."${table}" ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMP`);
+          }
         }
-      } catch {
-        // الجدول غير موجود أو القاعدة جديدة — نتابع التهيئة الكاملة
+        if (installedVersion !== SCHEMA_META_VERSION) {
+          await targetPool.query(
+            `INSERT INTO _schema_meta (version) VALUES ($1) ON CONFLICT (version) DO NOTHING`,
+            [SCHEMA_META_VERSION]
+          );
+        }
+        await targetPool.query(HA_QUEUE_DDL).catch(() => {});
+        await targetPool.query(
+          `UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE AND sql_text ~ '\\$[0-9]+' AND (params_json IS NULL OR params_json = '' OR params_json = '[]')`
+        ).catch(() => {});
+        globalForSchema.__maestroPoolSchemaSynced!.add(targetPool);
+        return;
       }
     }
 
@@ -546,6 +566,9 @@ export async function ensureSchemaOnPool(
           `تعذر إنشاء الجداول التالية في ${label} (${stillMissing.join(", ")}): ${errors[0] || "خطأ غير معروف"}`
         );
       }
+
+      await client.query(`SELECT deleted_at FROM customers LIMIT 0`);
+      await client.query(`SELECT deleted_at FROM rentals LIMIT 0`);
 
       await client.query(
         `CREATE TABLE IF NOT EXISTS _schema_meta (version INT PRIMARY KEY, applied_at TIMESTAMPTZ DEFAULT NOW())`

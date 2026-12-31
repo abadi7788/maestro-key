@@ -80,11 +80,13 @@ export default function CustomersPage() {
         </div>
         <button onClick={openAdd} className="btn-gold"><Plus size={18} /> إضافة عميل</button>
       </div>
+      {err && !editing && <div className="mb-4 rounded-xl bg-red-500/10 p-3 text-sm font-bold text-red-300">{err} <Link href="/trash?tab=customers" className="underline">سلة المحذوفات</Link></div>}
+      {ok && <div className="mb-4 rounded-xl bg-emerald-500/10 p-3 text-sm font-bold text-emerald-300">{ok} <Link href="/trash?tab=customers" className="underline">فتح السلة</Link></div>}
       <div className="card relative mb-4 p-4"><Search size={17} className="absolute right-7 top-1/2 -translate-y-1/2 text-slate-400" /><input className="field pr-10" placeholder="بحث بالاسم أو الرقم…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
       {!rows ? <Spinner /> : filtered.length === 0 ? <Empty icon={<Users size={44} />} title="لا يوجد عملاء بعد" hint="أضف عميلاً يدوياً بالزر أعلاه، أو يُضاف تلقائياً عند أول عملية بيع." /> : (
         <div className="space-y-3">
           {filtered.map((c) => {
-            const active = c.rentals.filter((r: any) => r.status === "ACTIVE");
+            const active = c.rentals.filter((r: any) => r.status === "ACTIVE" && !r.deletedAt);
             const isOpen = open === c.id;
             return (
               <article key={c.id} className="card overflow-hidden">
@@ -102,16 +104,13 @@ export default function CustomersPage() {
                   </button>
                   <button onClick={() => openEdit(c)} title="تعديل بيانات العميل" className="mr-1 rounded-lg bg-white/[.06] p-2 text-slate-200 transition hover:bg-[#eaf3ff] hover:text-[#174ea6]"><Pencil size={16} /></button>
                   <button onClick={async () => {
-                    if (c.rentals?.length) {
-                      alert("هذا العميل مرتبط باشتراكات. احذف الاشتراكات المراد حذفها من صفحة الاشتراكات أولاً؛ السجلات لا تُحذف تلقائياً.");
-                      return;
-                    }
-                    if (!confirm(`حذف العميل ${c.name} نهائياً؟`)) return;
+                    if (!confirm(`نقل العميل ${c.name} إلى سلة المحذوفات؟ تبقى اشتراكاته وسنداته وأرصدته كما هي، ويمكن استرجاعه من السلة.`)) return;
                     setBusy(true);
                     try {
                       await api("/api/manage", { method: "POST", body: JSON.stringify({ action: "deleteCustomer", id: c.id }) });
                       setRows((prev) => prev?.filter((x) => x.id !== c.id) ?? null);
                       invalidateCache("/api/admin-data");
+                      setOk("تم نقل العميل إلى سلة المحذوفات.");
                       void load(true);
                     } catch (e: any) {
                       alert(e.message || "تعذر حذف العميل");
@@ -119,7 +118,7 @@ export default function CustomersPage() {
                     } finally {
                       setBusy(false);
                     }
-                  }} disabled={busy} title="حذف العميل" className="rounded-lg bg-red-500/15 p-2 text-red-300"><Trash2 size={16} /></button>
+                  }} disabled={busy} title="نقل العميل إلى سلة المحذوفات" className="rounded-lg bg-red-500/15 p-2 text-red-300"><Trash2 size={16} /></button>
                   <button onClick={() => setOpen(isOpen ? null : c.id)} className="rounded-lg p-2 text-slate-400"><ChevronDown size={19} className={`transition ${isOpen ? "rotate-180" : ""}`} /></button>
                 </div>
                 {isOpen && (
@@ -130,7 +129,7 @@ export default function CustomersPage() {
                       <div className="space-y-2">
                         {c.rentals.map((r: any) => (
                           <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[#101828] px-3 py-2.5 text-[13px] font-semibold shadow-sm">
-                            <span className="font-extrabold">{r.platformName}</span>{rentalBadge(r.status)}
+                            <span className="font-extrabold">{r.platformName}</span>{rentalBadge(r.status)}{r.deletedAt && <Badge tone="red">في المحذوفات</Badge>}
                             <span className="text-slate-500">{r.isLifetime ? "اشتراك دائم ♾️" : <>{fmtDate(r.startDate)} ← {fmtDate(r.endDate)} ({r.durationDays} يوم)</>}{r.activationStatus === "ACTIVATED" ? " • ⚡ مُفعّل" : r.activationStatus === "PENDING" ? " • ⏳ بانتظار التفعيل" : ""}</span>
                             <span dir="ltr" className="font-mono text-xs text-slate-400">{r.accountEmail}</span>
                             {r.whatsappAlertSent && <Badge tone="blue">نُبّه واتساب ✓</Badge>}

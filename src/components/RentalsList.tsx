@@ -203,7 +203,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
 
   return (
     <div>
-      {msg && <div className="mb-4 rounded-2xl bg-emerald-500/10 px-4 py-3 font-bold text-emerald-300">{msg}</div>}
+      {msg && <div className="mb-4 rounded-2xl bg-emerald-500/10 px-4 py-3 font-bold text-emerald-300">{msg}{msg.includes("سلة المحذوفات") && <Link href="/trash?tab=rentals" className="mr-2 underline">فتح السلة</Link>}</div>}
 
       {/* تصنيف وفصل المنتجات الرقمية والاشتراكات */}
       <div className="mb-4 flex flex-wrap gap-2">
@@ -373,7 +373,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                         onClick={() => openDeleteModal(r)}
                         className="inline-flex items-center gap-1 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-black text-red-300 transition hover:bg-red-500/20 active:scale-[.98]"
                       >
-                        <Trash2 size={13} /> حذف نهائي
+                        <Trash2 size={13} /> حذف
                       </button>
                     </>
                   )}
@@ -888,6 +888,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     invalidateCache("/api/admin-data");
                     invalidateCache("/api/accounts");
                     invalidateCache("/api/meta");
+                    invalidateCache("/api/rentals");
                     void load(true);
                   } catch (err: any) {
                     if (prevRows) {
@@ -912,16 +913,15 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
         )}
       </Modal>
 
-      {/* مودال الحذف النهائي */}
-      <Modal open={!!deleteRental} onClose={() => setDeleteRental(null)} title="⚠️ حذف نهائي للاشتراك (Hard Delete)">
+      {/* نقل الاشتراك إلى السلة */}
+      <Modal open={!!deleteRental} onClose={() => !deleteBusy && setDeleteRental(null)} title="نقل الاشتراك إلى سلة المحذوفات">
         {deleteRental && (
           <div className="space-y-4">
             <div className="rounded-2xl border border-red-500/40 bg-red-500/15 p-4 text-xs font-semibold leading-relaxed text-red-200">
               <div className="flex items-center gap-2 font-black text-sm text-red-300 mb-1">
-                <ShieldAlert size={18} /> تحذير أمني شديد: عملية لا رجعة فيها
+                <ShieldAlert size={18} /> يمكنك استرجاع الاشتراك من السلة
               </div>
-              سيتم <b>حذف هذا الاشتراك وسنداته وسجلات رسائله نهائياً من قاعدة البيانات</b>، مع تحرير المخزون إذا لم يكن مرتبطاً باشتراك آخر.
-              تبقى حركات المحفظة والأرصدة كما هي؛ الحذف ليس استرجاعاً للمبلغ. يُستخدم هذا الخيار لحذف العمليات التجريبية أو الأخطاء التامة.
+              سيختفي الاشتراك من قائمة الاشتراكات إلى سلة المحذوفات فقط. تبقى السندات والأرصدة والمخزون المرتبط به كما هي؛ لا يُحرر المخزون ولا يُسترجع المبلغ عند النقل للسلة. يمكنك الاسترجاع أو الحذف النهائي من السلة.
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[.04] p-3 text-xs text-slate-300">
               العميل: <b className="text-white">{deleteRental.customerName}</b> ({deleteRental.customerPhone})<br />
@@ -943,7 +943,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                     await api("/api/actions", {
                       method: "POST",
                       body: JSON.stringify({
-                        action: "hardDeleteRental",
+                        action: "archiveRental",
                         rentalId: target.id,
                       }),
                     });
@@ -952,7 +952,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       setRows(next);
                       setCached(currentUrl, { rentals: next, platforms: platformsList });
                     }
-                    setMsg("✓ تم حذف الاشتراك مع الحفاظ على حركات المحفظة والأرصدة");
+                    setMsg("✓ تم نقل الاشتراك إلى سلة المحذوفات");
                     setDeleteRental(null);
                     invalidateCache("/api/admin-data");
                     invalidateCache("/api/accounts");
@@ -970,7 +970,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 }}
                 className="btn-danger flex-1 py-2.5 text-xs font-black bg-red-600 hover:bg-red-700"
               >
-                {deleteBusy ? "جارِ الحذف..." : "تأكيد الحذف النهائي"}
+                {deleteBusy ? "جارِ النقل..." : "نقل إلى المحذوفات"}
               </button>
               <button type="button" onClick={() => setDeleteRental(null)} className="btn-ghost py-2.5 text-xs">
                 إلغاء

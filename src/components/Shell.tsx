@@ -23,6 +23,7 @@ import {
 import { isAdminRole } from "@/lib/roles";
 import BrandLogo from "@/components/BrandLogo";
 import AlertWatcher from "@/components/AlertWatcher";
+import StartupScreen from "@/components/StartupScreen";
 
 type NavItem = { href: string; label: string; icon: ReactNode; adminOnly?: boolean; staffOnly?: boolean; mobile?: boolean };
 
@@ -247,12 +248,7 @@ export default function Shell({ children }: { children: ReactNode }) {
     };
   }, [me?.id, me?.role, pathname]);
 
-  if (loading) return (
-    <div className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-[#070b14]">
-      <BrandLogo size={112} />
-      <p className="font-black text-white">Maestro Key…</p>
-    </div>
-  );
+  if (loading) return <StartupScreen />;
   if (!me) return null;
 
   const isUser = me.role === "USER" || (!isAdminRole(me.role) && me.role !== "STAFF");

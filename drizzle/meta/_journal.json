@@ -15,6 +15,13 @@
       "when": 1794476116742,
       "tag": "0001_cultured_blue_marvel",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798710900000,
+      "tag": "0002_customer_rental_trash",
+      "breakpoints": true
     }
   ]
 }
