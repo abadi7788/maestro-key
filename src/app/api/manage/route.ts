@@ -1,3 +1,5 @@
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, revokeCardsForCustomer, revokeCardsForPlatform } from "@/lib/smart-card-guard";
 import { db } from "@/db";
 import { platforms, paymentMethods, users, settings, customers, rentals, payments, auditLogs, pushSubscriptions, alerts, accounts, whatsappLogs } from "@/db/schema";
 import { and, eq, ne, inArray, isNull } from "drizzle-orm";
@@ -12,7 +14,7 @@ import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(req: Request) {
+async function postImpl(req: Request) {
   try {
     await ensureSeeded();
     const admin = await requireAdmin();
@@ -43,7 +45,7 @@ export async function POST(req: Request) {
         isLifetime: b.isLifetime === true,
       };
       if (imageUrl !== undefined) patch.imageUrl = imageUrl || null;
-      if (b.id) await db.update(platforms).set(patch).where(eq(platforms.id, Number(b.id)));
+      if (b.id) { await revokeCardsForPlatform(Number(b.id)); await db.update(platforms).set(patch).where(eq(platforms.id, Number(b.id))); }
       else {
         await db.insert(platforms).values(patch as typeof platforms.$inferInsert);
         await notifyAdmin({ title: "إضافة منصة", body: `تم إضافة منصة ${name}`, kind: "ADDITION", href: "/settings" });
@@ -195,6 +197,7 @@ export async function POST(req: Request) {
           : inArray(customers.phone, phoneVariants(phone))).limit(1);
       if (dup.length) return jsonError(dup[0].deletedAt ? "هذا الرقم لعميل في سلة المحذوفات. استعد العميل أولاً." : "يوجد عميل آخر مسجل بنفس هذا الرقم", 409);
       if (b.id) {
+        await revokeCardsForCustomer(Number(b.id));
         const [updated] = await db.update(customers).set({ name, phone, notes: b.notes !== undefined ? String(b.notes) : undefined }).where(and(eq(customers.id, Number(b.id)), isNull(customers.deletedAt))).returning({ id: customers.id });
         if (!updated) return jsonError("العميل غير موجود أو في سلة المحذوفات؛ استعده أولاً.", 409);
         await audit(admin, "CUSTOMER_UPDATED", "customers", Number(b.id), `${name} — ${phone}`);
@@ -257,6 +260,7 @@ export async function POST(req: Request) {
       const id = Number(b.id);
       if (!Number.isSafeInteger(id) || id <= 0) return jsonError("رقم العميل غير صالح", 400);
       const archiving = action === "deleteCustomer";
+      if(archiving) await revokeCardsForCustomer(id);
       const outcome = await db.transaction(async (tx) => {
         const [customer] = await tx.select({ id: customers.id, deletedAt: customers.deletedAt }).from(customers).where(eq(customers.id, id)).for("update");
         if (!customer) return "missing";
@@ -307,6 +311,7 @@ export async function POST(req: Request) {
     if (action === "saveSettings") {
       const entries = Object.entries(b.settings || {}) as [string, string][];
       for (const [key, value] of entries) {
+        if(key.startsWith("smart_card_")) continue;
         if (key === "smtp_pass" && !String(value || "").trim()) continue;
         const stored = key === "smtp_pass" && value && !String(value).startsWith("v1:") ? encryptText(String(value)) : String(value);
         const exists = await db.select({ id: settings.id }).from(settings).where(eq(settings.key, key)).limit(1);
@@ -318,4 +323,16 @@ export async function POST(req: Request) {
     }
     return jsonError("إجراء غير معروف");
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
+}
+
+export async function POST(req: Request) {
+  if(!smartCardEnabled())return postImpl(req);
+  try {
+    await requireAdmin();
+    const b=await req.clone().json().catch(()=>({}));if(!["upsertPlatform","deletePlatform","upsertCustomer","deleteCustomer","restoreCustomer","permanentDeleteCustomer"].includes(String(b.action)))return postImpl(req);
+    return await withSmartCardLock(()=>postImpl(req));
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return Response.json({error:"تعذر تأمين عملية الاشتراك. حاول مرة أخرى."},{status:503});
+  }
 }

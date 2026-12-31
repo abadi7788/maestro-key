@@ -6,7 +6,7 @@ import {
   Phone, Search, ShoppingCart, Sparkles, Trash2, User, Wallet, XCircle, RefreshCcw, RefreshCw, ArrowRightLeft, Plus,
   Crown, UserRound, ScanLine, ArrowLeft, Zap, Hand, Coins,
 } from "lucide-react";
-import { api, cachedApi, fileToDataUrl, fmtDate, daysLeft, openWhatsApp, fetchMe, getCached, getCachedMe, invalidateCache, formatSeatsCount, subscribeMe, updateCachedMe } from "@/lib/client";
+import { api, cachedApi, fileToDataUrl, fmtDate, daysLeft, openWhatsApp, openSubscriptionWhatsApp, fetchMe, getCached, getCachedMe, invalidateCache, formatSeatsCount, subscribeMe, updateCachedMe } from "@/lib/client";
 import { Badge, CopyBtn, PlatformLogo, Spinner, rentalBadge } from "@/components/ui";
 import { normalizeDeliveryMode } from "@/lib/delivery";
 
@@ -335,7 +335,7 @@ export default function SaleForm() {
                   </div>
                 ))}
               </div>
-              <button type="button" onClick={() => openWhatsApp(result.customer.phone, result.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
+              <button type="button" onClick={() => void openSubscriptionWhatsApp(result.rentalId, result.customer.phone, result.whatsappMessage, Boolean(result.isRenewal))} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
                 إرسال البيانات للعميل عبر واتساب
               </button>
               <div className="flex justify-center"><CopyBtn text={result.whatsappMessage} label="نسخ رسالة الواتساب كاملة" /></div>
@@ -452,7 +452,7 @@ export default function SaleForm() {
 
                   {result.whatsappMessage && (
                     <div className="space-y-2 pt-1">
-                      <button type="button" onClick={() => openWhatsApp(result.customer.phone, result.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
+                      <button type="button" onClick={() => void openSubscriptionWhatsApp(result.rentalId, result.customer.phone, result.whatsappMessage, Boolean(result.isRenewal))} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3.5 font-extrabold text-white transition hover:bg-[#178a45]">
                         إرسال البيانات للعميل عبر واتساب
                       </button>
                       <div className="flex justify-center"><CopyBtn text={result.whatsappMessage} label="نسخ رسالة الواتساب كاملة" /></div>

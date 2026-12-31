@@ -348,3 +348,18 @@ export function avatarFileToDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+const cardSending=new Set<number>();
+/** Sends via the existing manual WhatsApp flow. No automatic external messages. */
+export async function openSubscriptionWhatsApp(rentalId:number,phone:string,fallback:string,renewal=false):Promise<void>{
+  if(!Number.isSafeInteger(rentalId)||rentalId<=0){openWhatsApp(phone,fallback);return}
+  if(cardSending.has(rentalId))return;cardSending.add(rentalId);
+  try{
+    const r=await fetch("/api/smart-card",{method:"POST",headers:{"content-type":"application/json"},cache:"no-store",body:JSON.stringify({rentalId,renewal})});
+    const d=await r.json().catch(()=>null);
+    if(r.ok&&d?.ok&&d.message&&d.phone){openWhatsApp(d.phone,d.message);return}
+    if(d?.enabled===false){openWhatsApp(phone,fallback);return}
+    if(d?.reauthCard){if(window.confirm("لتفعيل بطاقة الاشتراك سجّل خروج ودخول بكلمة مرورك مرة واحدة. إرسال الرسالة النصية السابقة الآن؟"))openWhatsApp(phone,fallback);return}
+  }catch{}finally{cardSending.delete(rentalId)}
+  if(window.confirm("تعذر تجهيز رابط البطاقة. هل تريد فتح رسالة الواتساب النصية السابقة؟"))openWhatsApp(phone,fallback);
+}

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { AlarmClock, BellRing, Check, CheckCheck, ChevronDown, KeyRound, MessageCircle, Play, ReceiptText, ScanLine, UserMinus, X } from "lucide-react";
-import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, openWhatsApp, daysLeft } from "@/lib/client";
+import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, openWhatsApp, openSubscriptionWhatsApp, daysLeft } from "@/lib/client";
 import { Badge, Empty, Modal, ReceiptButton, Spinner } from "@/components/ui";
 
 const RENTALS_URL = "/api/rentals?view=all";
@@ -156,7 +156,7 @@ export default function InboxPage() {
       setMsg(modeOf(r) === "LINK_ONLY" || formSnapshot.link.trim()
         ? `✓ تم إرسال رابط اشتراك ${r.customerName} — وصله إشعار واتساب بالرابط، وأُشعر الموظف.`
         : `✓ تم تفعيل اشتراك ${r.customerName} — وصل إشعار واتساب، وأُشعر الموظف.`);
-      setLastActivation({ customerPhone: d.customerPhone, whatsappMessage: d.whatsappMessage });
+      setLastActivation({ rentalId: d.rentalId, customerPhone: d.customerPhone, whatsappMessage: d.whatsappMessage });
       setActForm({ email: "", password: "", link: "", pin: "", note: "" });
       invalidateCache("/api/admin-data");
       void load(true);
@@ -206,7 +206,7 @@ export default function InboxPage() {
           <div className="flex-1 text-[13px] font-bold text-emerald-200">
             ✓ رسالة التفعيل جاهزة. أرسلها للعميل الآن عبر واتساب (أو عبر «مبيعاتي» → عرض بيانات الحساب).
           </div>
-          <button type="button" onClick={() => openWhatsApp(lastActivation.customerPhone, lastActivation.whatsappMessage)} className="btn-ghost text-xs border-[#1fa855]/40 bg-[#1fa855]/20 text-emerald-100">
+          <button type="button" onClick={() => void openSubscriptionWhatsApp(Number(lastActivation.rentalId), lastActivation.customerPhone, lastActivation.whatsappMessage)} className="btn-ghost text-xs border-[#1fa855]/40 bg-[#1fa855]/20 text-emerald-100">
             <MessageCircle size={15} /> إرسال عبر واتساب
           </button>
           <button onClick={() => setLastActivation(null)} className="text-slate-400 hover:text-white"><X size={16} /></button>

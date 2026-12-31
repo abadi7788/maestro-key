@@ -50,6 +50,7 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
     notes: "", 
     inviteLink: "", 
     licenseKey: "", 
+    needsCode: false, otpLink: "", clearOtpLink: false,
     maxUses: "", 
     email: "", 
     password: "", 
@@ -367,6 +368,7 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                       {(kind === "CREDENTIALS" || (kind === "LICENSE_KEY" && a.hasLicenseKey)) && (
                         <button onClick={() => reveal(a.id)} className="btn-ghost px-3 py-2 text-xs">{revealed[a.id] ? <EyeOff size={15} /> : <Eye size={15} />} {revealed[a.id] ? "إخفاء" : kind === "LICENSE_KEY" ? "عرض الكود" : "عرض كلمة المرور"}</button>
                       )}
+                      {a.hasOtpLink && <><button type="button" className="btn-ghost px-3 py-2 text-xs" onClick={async()=>{try{const x=await api<{link:string}>("/api/accounts/otp",{method:"POST",body:JSON.stringify({accountId:a.id})});window.location.href=x.link}catch{setMsg("تعذر فتح رابط الكود")}}}>فتح رابط استلام الكود</button><button type="button" className="btn-ghost px-3 py-2 text-xs" onClick={async()=>{try{const x=await api<{link:string}>("/api/accounts/otp",{method:"POST",body:JSON.stringify({accountId:a.id})});await navigator.clipboard.writeText(x.link);setMsg("تم نسخ رابط الكود")}catch{setMsg("تعذر نسخ رابط الكود")}}}>نسخ رابط الكود</button></>}
                       <button onClick={() => { 
                         setEditing(a); 
                         setForm({ 
@@ -380,6 +382,7 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                           deliveryKind: kind, 
                           inviteLink: a.inviteLink || "", 
                           licenseKey: "", 
+                          needsCode: a.needsCode===true, otpLink: "", clearOtpLink: false,
                           maxUses: a.maxUses ?? "", 
                           salePrice: a.salePrice ?? "",
                           type: a.type || "PROFILE",
@@ -622,6 +625,14 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
             <div>
               <label className="label">💵 سعر البيع المقترح (ر.ي) <span className="font-semibold text-slate-500">(اختياري)</span></label>
               <input className="field" inputMode="numeric" placeholder="يسجله المدير ويظهر للموظف" value={form.salePrice || ""} onChange={(e) => setForm({ ...form, salePrice: e.target.value.replace(/\D/g, "") })} />
+            </div>
+
+            <div className="sm:col-span-2 rounded-xl border border-white/10 p-3 space-y-2">
+              <label className="flex gap-2 items-center text-sm font-bold"><input type="checkbox" checked={form.needsCode===true} onChange={e=>setForm({...form,needsCode:e.target.checked})}/> يحتاج العميل إلى طلب كود تسجيل الدخول</label>
+              <label className="label">رابط استلام كود التحقق (خاص بالإدارة)</label>
+              <input className="field" dir="ltr" type="url" placeholder={editing?.hasOtpLink?"موجود، اتركه فارغاً للاحتفاظ به":"https://..."} value={form.otpLink||""} onChange={e=>setForm({...form,otpLink:e.target.value,clearOtpLink:false})}/>
+              {editing?.hasOtpLink&&<label className="flex gap-2 items-center text-xs"><input type="checkbox" checked={form.clearOtpLink===true} onChange={e=>setForm({...form,clearOtpLink:e.target.checked,otpLink:""})}/> إزالة الرابط المحفوظ</label>}
+              <p className="text-xs text-slate-400">لا يظهر هذا الرابط في بطاقة العميل، ولا يتم إرساله إلى تيليجرام.</p>
             </div>
 
             <div className="sm:col-span-2">

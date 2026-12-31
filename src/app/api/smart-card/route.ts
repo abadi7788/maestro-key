@@ -1,0 +1,49 @@
+import { requireSmartCardProof } from "@/lib/smart-card-auth";
+import { getOtpFlags } from "@/lib/smart-card-otp";
+import { db } from "@/db";
+import { rentals, customers, accounts, profiles, payments } from "@/db/schema";
+import { eq, desc } from "drizzle-orm";
+import { requireUser, jsonError } from "@/lib/auth";
+import { isAdminRole } from "@/lib/roles";
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, publishCard } from "@/lib/smart-card-guard";
+import { cardAllowed, projectCard } from "@/lib/smart-card-contract";
+import { GET as credentials } from "@/app/api/sales/credentials/route";
+export const dynamic="force-dynamic";
+export async function POST(req:Request) {
+  try {
+    const user=await requireUser();
+    if(!smartCardEnabled())return Response.json({enabled:false},{status:503});
+    await requireSmartCardProof(user);
+    const b=await req.json().catch(()=>({}));
+    const id=Number(b.rentalId);
+    if(!Number.isSafeInteger(id)||id<=0)return jsonError("رقم الاشتراك غير صالح");
+    return await withSmartCardLock(async()=>{
+      const [r]=await db.select().from(rentals).where(eq(rentals.id,id)).limit(1);
+      if(!r)return jsonError("اشتراك غير موجود",404);
+      if(!isAdminRole(user.role)&&r.createdBy!==user.id)return jsonError("غير مصرح",403);
+      if(!cardAllowed(r))return jsonError("الاشتراك غير متاح للمشاركة",409);
+      const [cust]=await db.select().from(customers).where(eq(customers.id,r.customerId)).limit(1);
+      if(!cust||cust.deletedAt)return jsonError("العميل غير متاح",409);
+      let needsCode=false;
+      if(r.accountId){
+        const [acc]=await db.select().from(accounts).where(eq(accounts.id,r.accountId)).limit(1);
+        if(!acc||acc.isDeleted||(acc.expiryDate&&new Date(acc.expiryDate).getTime()<=Date.now()))return jsonError("الحساب غير متاح",409);
+        if(acc.expiryDate&&(r.isLifetime||acc.expiryDate.getTime()<r.endDate.getTime()))return jsonError("صلاحية الحساب أقصر من الاشتراك؛ راجع المخزون قبل إصدار البطاقة",409);
+        needsCode=(await getOtpFlags([r.accountId])).get(r.accountId)?.needsCode===true;
+      }
+      const [latestPay]=await db.select({status:payments.status,isCredit:payments.isCredit,isExtension:payments.isExtension}).from(payments).where(eq(payments.rentalId,id)).orderBy(desc(payments.id)).limit(1);
+      if(latestPay?.status==="PENDING"&&!latestPay.isCredit&&r.deliverySource!=="MANUAL"&&r.accountId!==null)return jsonError("السند بانتظار تأكيد المدير",409);
+      const old=await credentials(new Request(new URL("/api/sales/credentials?rentalId="+id,req.url)));
+      if(!old.ok)return old;
+      const delivery=await old.json();
+      if(r.profileId){const [profile]=await db.select({profileNo:profiles.profileNo}).from(profiles).where(eq(profiles.id,r.profileId)).limit(1);if(profile)delivery.profileLabel=String(profile.profileNo)}
+      const card=projectCard(r,delivery,needsCode);
+      const result=await publishCard(id,card,r.isLifetime?null:r.endDate.getTime(),b.renewal===true||r.rentalType==="RENEWAL"||latestPay?.isExtension===true);
+      return Response.json({ok:true,phone:cust.phone,message:result.message,link:result.link},{headers:{"cache-control":"no-store, private"}});
+    });
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return jsonError("تعذر تجهيز بطاقة الاشتراك. يمكنك استخدام الرسالة النصية السابقة.",503);
+  }
+}

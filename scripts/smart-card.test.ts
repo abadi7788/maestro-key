@@ -1,0 +1,78 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { cardAllowed, projectCard, smartCardMessage } from "../src/lib/smart-card-contract";
+import { readFileSync } from "node:fs";
+const now=Date.now();
+const r={id:4,durationDays:30,isLifetime:false,endDate:new Date(now+86400000),status:"ACTIVE",deletedAt:null,refundedAt:null,activationStatus:"NOT_REQUIRED"};
+const d={customerName:"عميل وهمي",platformName:"Netflix",email:"demo@example.test",password:"demo-only",profileLabel:"3",pin:"1234",link:"https://example.test/invite",licenseKey:"TEST-KEY",note:"demo",debt:444,adminOtpLink:"https://private.example.test",walletBalance:5};
+test("all seven card modes and field filtering",()=>{
+ const samples=[
+  [{accountType:"FULL"},["email","password"],["pin","profile","licenseKey","activationLink"]],
+  [{accountType:"PROFILE"},["email","password","pin","profile"],["licenseKey","activationLink"]],
+  [{accountDeliveryKind:"INVITE_LINK"},["activationLink"],["password","pin","email"]],
+  [{accountDeliveryKind:"LICENSE_KEY"},["licenseKey"],["password","pin","email"]],
+  [{deliveryMode:"ON_DEMAND_EMAIL"},["email"],["password","pin","licenseKey"]],
+  [{manual:true},["email","password","licenseKey","activationLink","note"],[]],
+ ] as const;
+ for(const [change,include,exclude] of samples){
+  const c=projectCard(r,{...d,...change},true);
+  for(const f of include)assert(c[f],f);
+  for(const f of exclude)assert(!(f in c),f);
+  for(const f of ["debt","walletBalance","adminOtpLink"])assert(!(f in c),f);
+  assert.equal(c.needsCode,true);
+ }
+ const life=projectCard({...r,isLifetime:true,status:"COMPLETED",durationDays:0,endDate:new Date(0)},d);assert.equal(life.lifetime,true);
+});
+test("expired, deleted, refunded, rejected, pending and closed never issue a card",()=>{
+ for(const patch of [{endDate:new Date(now-1000)},{deletedAt:new Date()},{refundedAt:new Date()},{status:"REJECTED"},{status:"CLOSED"},{activationStatus:"PENDING"}]){
+  assert.equal(cardAllowed({...r,...patch}),false);
+  assert.throws(()=>projectCard({...r,...patch},d));
+ }
+});
+test("new and renewal messages never include credentials or administration link",()=>{
+ const card=projectCard(r,{...d,accountType:"PROFILE"},true);
+ for(const renewal of [false,true]){
+  const msg=smartCardMessage(card,"https://card.example.test/#opaque",r.endDate,renewal);
+  for(const secret of [d.password,d.pin,d.licenseKey,d.adminOtpLink,"walletBalance"])assert(!msg.includes(secret),secret);
+  assert(msg.includes("https://card.example.test/#opaque"));assert(msg.includes(d.email));
+  assert(!msg.includes("رمز البطاقة"));
+  if(renewal)assert(msg.includes("تجديد"));
+ }
+});
+test("source-level coverage for guarded rental lifecycle, credential permission and external backup filtering",()=>{
+ const act=readFileSync("src/app/api/actions/route.ts","utf8");
+ for(const action of ["rejectPayment","editRental","rollbackRental","archiveRental","hardDeleteRental","freeProfile","activateRental","cancelAndRefundToWallet","compensateReplacement"])assert(act.includes('action === "'+action+'"'));
+ assert(act.includes("withSmartCardLock(()=>postImpl(req))"));
+ const route=readFileSync("src/app/api/smart-card/route.ts","utf8");assert(route.includes("r.createdBy!==user.id"));assert(route.includes("await credentials("));assert(route.includes("cardAllowed(r)"));
+ for(const f of ["src/lib/backup.ts","scripts/daily-backup-and-sync.mjs"])assert(readFileSync(f,"utf8").includes("smart_card_otp_"));
+});
+import { cardLifecycle, type CardState } from "../src/lib/smart-card-lifecycle";
+test("issuer records pending before sending; uncertain remote result retries same version",async()=>{
+ let state:CardState|null=null, versions:number[]=[], fail=true;
+ const client=cardLifecycle({read:async()=>state,write:async(_id,s)=>{state=s}},{
+  publish:async(_id,v)=>{assert.equal(state?.state,"issuing");versions.push(v);if(fail)throw Error("timeout");return {link:"https://cards.example/#x",message:"demo"}},revoke:async()=>{},
+ },()=>100);
+ await assert.rejects(client.publish(1,"fingerprint",500));
+ assert.equal((state as CardState|null)?.state,"issuing");
+ fail=false;await client.publish(1,"fingerprint",500);
+ assert.deepEqual(versions,[100,100]);assert.equal((state as CardState|null)?.state,"active");
+});
+test("revocation error cannot clear active state; changed delivery revokes before reissue",async()=>{
+ let state:CardState|null={version:10,fingerprint:"old",state:"active",expiresAt:500},fail=true;const events:string[]=[];
+ const client=cardLifecycle({read:async()=>state,write:async(_id,s)=>{state=s;events.push("state:"+s.state)}},{
+  publish:async(_id,v)=>{events.push("publish:"+v);return {link:"https://cards.example/#x",message:"demo"}},
+  revoke:async(_id,v)=>{events.push("revoke:"+v);if(fail)throw Error("timeout")}
+ },()=>100);
+ await assert.rejects(client.publish(1,"new",600));assert.equal((state as CardState|null)?.state,"active");
+ fail=false;events.length=0;await client.publish(1,"new",600);
+ assert.deepEqual(events,["revoke:100","state:revoked","state:issuing","publish:101","state:active"]);
+});
+import { createProof,verifyProof } from "../src/lib/smart-card-proof";
+test("card-only proof: a legacy session signature alone cannot issue cards",()=>{
+ const key="a".repeat(44), token="legacy-session-fixture", hash="bcrypt-hash-fixture",now=Date.now();
+ const proof=createProof(key,token,1,hash,now)!;assert(verifyProof(key,proof,token,1,hash,now));
+ for(const args of [[undefined,token,1,hash],[proof,"forged-token",1,hash],[proof,token,2,hash],[proof,token,1,"changed-password-hash"]] as const)assert(!verifyProof(key,args[0],args[1],args[2],args[3],now));
+ assert(!verifyProof("wrong".repeat(9),proof,token,1,hash,now));
+ assert(!verifyProof(key,proof,token,1,hash,now+13*3600000));
+ assert.equal(createProof("",token,1,hash,now),null);
+});

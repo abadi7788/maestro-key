@@ -1,3 +1,5 @@
+import { hasPermission } from "@/lib/permissions";
+import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
 import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles } from "@/db/schema";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -98,9 +100,11 @@ export async function GET(req: Request) {
     }
 
     const admin = isAdminRole(user.role);
+    const otpFlags=hasPermission(user,"INVENTORY_MANAGE")?await getOtpFlags([...new Set(rows.map(r=>r.accountId).filter((id):id is number=>id!=null))]):new Map();
     const enriched = rows.map((r) => ({
       ...r,
       accountEmail: admin ? r.accountEmail : null,
+      hasOtpLink: r.accountId?Boolean(otpFlags.get(r.accountId)?.hasOtpLink):false,
       profileNo: r.profileId ? profMap.get(r.profileId) ?? null : null,
       payments: paysByRental.get(r.id) || [],
     })).filter((r) => !paymentStatus || r.payments.some((p) => p.status === paymentStatus));

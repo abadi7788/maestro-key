@@ -931,7 +931,9 @@ async function main() {
 
   const today = new Date().toISOString().slice(0, 10);
   const latestPath = path.join(outDir, "maestro-key-backup-latest.json.gz");
-  const jsonBuffer = Buffer.from(JSON.stringify(snapshot), "utf8");
+  const publicSettings=(snapshot.tables.settings||[]).filter(row=>!String(row.key).startsWith("smart_card_otp_"));
+  const externalSnapshot={...snapshot,tables:{...snapshot.tables,settings:publicSettings,whatsapp_logs:(snapshot.tables.whatsapp_logs||[]).map(row=>row.kind==="ACTIVATION"?{...row,message:"[بيانات التفعيل الخاصة محفوظة في النظام]"}:row)},counts:{...snapshot.counts,settings:publicSettings.length}};
+  const jsonBuffer = Buffer.from(JSON.stringify(externalSnapshot), "utf8");
   const gzBuffer = await gzipAsync(jsonBuffer, { level: 9 });
 
   await fs.writeFile(`${latestPath}.tmp`, gzBuffer, { mode: 0o600 });
@@ -942,7 +944,7 @@ async function main() {
   const telegramResult = await sendBackupToTelegram({
     buffer: gzBuffer,
     filename: `maestro-key-backup-${today}.json.gz`,
-    snapshot,
+    snapshot: externalSnapshot,
   });
 
   if (hasBackup) {

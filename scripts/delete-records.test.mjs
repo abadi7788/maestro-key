@@ -28,9 +28,10 @@ function fixture() {
     auditLogs: [],
   };
 }
-function setup(initial = fixture(), { failAudit = false, role = "ADMIN" } = {}) {
+function setup(initial = fixture(), { failAudit = false, failRevoke = false, role = "ADMIN" } = {}) {
   let records = structuredClone(initial);
   const deletedObjects = [];
+  const revoked = [];
   const dbFor = (read, write) => {
     const db = {};
     db.select = (fields) => ({ from: (t) => {
@@ -79,6 +80,8 @@ function setup(initial = fixture(), { failAudit = false, role = "ADMIN" } = {}) 
     db,eq,and,inArray,...tables,
     user:{id:1,username:"fixture",role},admin:{id:1,username:"fixture"},
     now:new Date(),isAdminRole:(r)=>r==="ADMIN",jsonError:(error,status)=>({error,status}),
+    revokeCard:async(id)=>{if(failRevoke)throw {status:503,error:"revocation failure"};revoked.push(id)},
+    revokeCardsForCustomer:async(id)=>{if(failRevoke)throw {status:503,error:"revocation failure"};revoked.push("customer:"+id)},
     Response:{json:data=>data},sql:()=>"synthetic expression",
     isStorageRef:(ref)=>typeof ref==="string"&&ref.startsWith("storage:"),
     deleteReceiptFromStorage:async(ref)=>{deletedObjects.push(ref);},
@@ -99,7 +102,7 @@ function setup(initial = fixture(), { failAudit = false, role = "ADMIN" } = {}) 
     customer:(id, confirmPermanentDelete=true)=>run(customerBranch,"permanentDeleteCustomer",{id,confirmPermanentDelete}),
     archiveCustomer:(id)=>run(customerBranch,"deleteCustomer",{id}),
     restoreCustomer:(id)=>run(customerBranch,"restoreCustomer",{id}),
-    records:()=>records,deletedObjects
+    records:()=>records,deletedObjects,revoked
   };
 }
 
@@ -188,4 +191,12 @@ test("archive-aware sales, operational filters and financial reporting remain se
   assert.match(actions,/\["confirmPayment", "rejectPayment"\].*includes\(action\)/);
   assert.match(actions,/target\?\.deletedAt/);
   assert.match(daily,/lt\(rentals\.endDate, now\), isNull\(rentals\.deletedAt\)/);
+});
+
+test("revocation failure blocks archive without changing real or synthetic records",async()=>{
+ const s=setup(undefined,{failRevoke:true});
+ assert.equal((await s.archiveRental(10)).status,503);
+ assert.equal((await s.archiveCustomer(1)).status,503);
+ assert.deepEqual(s.records(),fixture());
+ assert.deepEqual(s.deletedObjects,[]);
 });

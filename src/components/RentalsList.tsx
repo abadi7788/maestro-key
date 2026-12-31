@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { Check, Copy, ExternalLink, KeyRound, Loader2, Lock, MessageCircle, Pencil, ReceiptText, RotateCcw, Search, ShieldAlert, Trash2, Undo2, X } from "lucide-react";
-import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, openWhatsApp, daysLeft, type Me } from "@/lib/client";
+import { api, cachedApi, fetchMe, fmtDate, fmtDateTime, getCached, getCachedMe, invalidateCache, money, setCached, openWhatsApp, openSubscriptionWhatsApp, daysLeft, type Me } from "@/lib/client";
 import { isAdminRole } from "@/lib/roles";
 import { Badge, CopyBtn, Empty, Modal, PlatformLogo, ReceiptButton, Spinner, paymentBadge, rentalBadge } from "@/components/ui";
 
@@ -200,6 +200,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
     return true;
   });
   const isAdmin = isAdminRole(me?.role);
+  const canRequestOtp = isAdmin || (()=>{try{return JSON.parse(me?.permissions||"{}").INVENTORY_MANAGE===true}catch{return false}})();
 
   return (
     <div>
@@ -343,6 +344,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                       <RotateCcw size={14} /> تعويض ببروفايل جديد
                     </button>
                   )}
+                  {canRequestOtp && r.accountId && r.hasOtpLink && <button type="button" className="btn-ghost py-2 text-xs" onClick={async()=>{try{const d=await api<{link:string}>("/api/accounts/otp",{method:"POST",body:JSON.stringify({accountId:r.accountId})});window.location.href=d.link}catch(e:any){setMsg(e?.message||"لا يوجد رابط استلام كود")}}}>فتح رابط استلام الكود</button>}
                   <button type="button" className="btn-ghost py-2 text-xs" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName}، معك متجر مايسترو كي بخصوص اشتراك ${r.platformName}.`)}><MessageCircle size={15} className="text-[#1fa855]" /> مراسلة العميل</button>
                   {!isOneTime && (r.status === "ACTIVE" || r.status === "ENDED") && (
                     <Link href={`/sale?phone=${encodeURIComponent(r.customerPhone)}&platformId=${r.platformId}`} className="btn-ghost py-2 text-xs">↻ تسجيل تجديد لهذا العميل</Link>
@@ -457,7 +459,7 @@ export default function RentalsList({ mode }: { mode: "all" | "mine" }) {
                 ))}
               </>
             )}
-            <button type="button" onClick={() => openWhatsApp(credData.customerPhone, credData.whatsappMessage)} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
+            <button type="button" onClick={() => void openSubscriptionWhatsApp(Number(credRental?.id), credData.customerPhone, credData.whatsappMessage, credRental?.rentalType === "RENEWAL")} className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-5 py-3 font-extrabold text-white transition hover:bg-[#178a45]">
               <MessageCircle size={18} /> إرسال للعميل عبر واتساب
             </button>
             <CopyBtn text={credData.whatsappMessage} label="نسخ رسالة الواتساب كاملة" />

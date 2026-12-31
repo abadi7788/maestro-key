@@ -1,3 +1,4 @@
+import { createProof, proofCookie } from "@/lib/smart-card-proof";
 import crypto from "crypto";
 import { db } from "@/db";
 import { users, emailCodes, settings } from "@/db/schema";
@@ -13,11 +14,14 @@ import { sendAdminTelegramMessage } from "@/lib/telegram";
 
 const ADMIN_EMAIL = "almaystrwbady@gmail.com";
 
-function sessionResponse(user: { id: number; username: string; displayName: string; role: string }) {
+function sessionResponse(user: { id: number; username: string; displayName: string; role: string }, passwordHash?:string) {
   const token = signSession({ userId: user.id, role: user.role, username: user.username });
-  return new Response(JSON.stringify({ user }), {
-    headers: { "content-type": "application/json", "Set-Cookie": `maestro_session=${token}; Path=/; HttpOnly; Max-Age=${12 * 3600}; SameSite=Lax` },
-  });
+  const headers=new Headers({"content-type":"application/json","Set-Cookie":`maestro_session=${token}; Path=/; HttpOnly; Max-Age=${12*3600}; SameSite=Lax`});
+  // Add a separate proof cookie for the new card only, after a real password login.
+  // The original login/session signature and credentials remain untouched.
+  if(passwordHash){const proof=createProof(process.env.SMART_CARD_ADMIN_KEY,token,user.id,passwordHash);if(proof)headers.append("Set-Cookie",proofCookie(proof))}
+  else headers.append("Set-Cookie",proofCookie(null));
+  return new Response(JSON.stringify({user}),{headers});
 }
 
 // Option B: بيانات بريد الجيميل مثبتة داخل الكود حتى لا تُفقد عند تحديث .env
@@ -134,9 +138,9 @@ export async function POST(req: Request) {
   await ensureSeeded();
   const body = await req.json().catch(() => ({}));
   if (body.action === "logout") {
-    return new Response(JSON.stringify({ ok: true }), {
-      headers: { "content-type": "application/json", "Set-Cookie": "maestro_session=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax" },
-    });
+    const headers=new Headers({"content-type":"application/json","Set-Cookie":"maestro_session=; Path=/; HttpOnly; Max-Age=0; SameSite=Lax"});
+    headers.append("Set-Cookie",proofCookie(null));
+    return new Response(JSON.stringify({ok:true}),{headers});
   }
 
   const email = String(body.email || "").trim().toLowerCase();
@@ -305,5 +309,5 @@ export async function POST(req: Request) {
     lastLoginAt: new Date(),
   }).where(eq(users.id, user.id));
   await audit(user, "LOGIN", "users", user.id, "تسجيل دخول ناجح");
-  return sessionResponse({ id: user.id, username: user.username, displayName: user.displayName, role: user.role });
+  return sessionResponse({ id: user.id, username: user.username, displayName: user.displayName, role: user.role },user.passwordHash);
 }

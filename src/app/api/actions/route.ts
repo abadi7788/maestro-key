@@ -1,3 +1,5 @@
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, revokeCard, revokeCardsForAccount, revokeCardsForCustomer, revokeCardsForProfile } from "@/lib/smart-card-guard";
 import { db } from "@/db";
 import { accounts, profiles, rentals, payments, customers, platforms, whatsappLogs, settings, walletTransactions, auditLogs } from "@/db/schema";
 import { and, eq, inArray, isNull, isNotNull, ne, or, sql } from "drizzle-orm";
@@ -18,7 +20,7 @@ import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
 
 export const dynamic = "force-dynamic";
 
-export async function POST(req: Request) {
+async function postImpl(req: Request) {
   try {
     await ensureSeeded();
     const user = await requireUser();
@@ -130,6 +132,7 @@ export async function POST(req: Request) {
     if (action === "confirmPayment") {
       const [pay] = await db.select().from(payments).where(eq(payments.id, Number(b.paymentId))).limit(1);
       if (!pay) return jsonError("سند غير موجود", 404);
+      if(!pay.isCredit)await revokeCard(pay.rentalId);
       await db.update(payments).set({ status: "CONFIRMED", reviewedBy: user.id, reviewedAt: now, rejectionReason: null }).where(eq(payments.id, pay.id));
 
       // المدة تبدأ من لحظة تأكيد المدير (لا من لحظة سحب السند من الموظف)
@@ -188,6 +191,7 @@ export async function POST(req: Request) {
       const reason = String(b.reason || "سند غير مقبول");
       const [pay] = await db.select().from(payments).where(eq(payments.id, Number(b.paymentId))).limit(1);
       if (!pay) return jsonError("سند غير موجود", 404);
+      await revokeCard(pay.rentalId);
       if (isStorageRef(pay.receiptImageData)) {
         await deleteReceiptFromStorage(pay.receiptImageData);
       }
@@ -246,6 +250,8 @@ export async function POST(req: Request) {
       const rentalId = Number(b.rentalId);
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("الاشتراك غير موجود", 404);
+      await revokeCard(rental.id);
+      if(b.customerName||b.customerPhone) await revokeCardsForCustomer(rental.customerId);
 
       const customerName = String(b.customerName || "").trim();
       const customerPhone = cleanPhone(String(b.customerPhone || ""));
@@ -374,6 +380,7 @@ export async function POST(req: Request) {
       const reason = String(b.reason || "استرجاع وإلغاء تفعيل الاشتراك من قبل الإدارة").trim();
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("الاشتراك غير موجود", 404);
+      await revokeCard(rental.id);
 
       // تحرير البروفايل فوراً ليعود متاحاً
       if (rental.profileId) {
@@ -439,6 +446,7 @@ export async function POST(req: Request) {
       const rentalId = Number(b.rentalId);
       if (!Number.isSafeInteger(rentalId) || rentalId <= 0) return jsonError("رقم الاشتراك غير صالح", 400);
       const archiving = action === "archiveRental";
+      if(archiving) await revokeCard(rentalId);
       const outcome = await db.transaction(async (tx) => {
         const [rental] = await tx.select({ id: rentals.id, deletedAt: rentals.deletedAt }).from(rentals).where(eq(rentals.id, rentalId)).for("update");
         if (!rental) return "missing";
@@ -463,6 +471,7 @@ export async function POST(req: Request) {
 
       if (b.confirmPermanentDelete !== true) return jsonError("يلزم تأكيد الحذف النهائي من سلة المحذوفات", 400);
 
+      await revokeCard(rentalId);
       const result = await db.transaction(async (tx) => {
         const [rental] = await tx.select().from(rentals).where(eq(rentals.id, rentalId)).for("update");
         if (!rental) return null;
@@ -534,6 +543,7 @@ export async function POST(req: Request) {
     if (action === "freeProfile") {
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, Number(b.rentalId))).limit(1);
       if (!rental) return jsonError("اشتراك غير موجود", 404);
+      await revokeCard(rental.id);
       await db.update(rentals).set({ status: "CLOSED", updatedAt: now }).where(eq(rentals.id, rental.id));
       if (rental.profileId) await db.update(profiles).set({ isOccupied: false, currentRentalId: null, status: "AVAILABLE", soldAt: null, soldBy: null }).where(eq(profiles.id, rental.profileId));
       if (rental.accountId) {
@@ -567,6 +577,7 @@ export async function POST(req: Request) {
         const ended = await db.select({ id: rentals.id }).from(rentals).where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ENDED")));
         if (ended.length) return jsonError("أزل العملاء المنتهية فترتهم من البروفايلات أولاً، ثم غيّر كلمة المرور", 409);
       }
+      await revokeCardsForAccount(accountId);
       await db.update(rentals).set({ status: "CLOSED", updatedAt: now }).where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ENDED")));
       await db.update(accounts).set({ passwordEncrypted: encryptText(newPassword), status: "AVAILABLE", updatedAt: now }).where(eq(accounts.id, accountId));
       await audit(user, "PASSWORD_CHANGED", "accounts", accountId, `تأكيد تغيير كلمة مرور ${acc.email} وإعادته للمخزون`);
@@ -579,6 +590,7 @@ export async function POST(req: Request) {
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("طلب غير موجود", 404);
       if (rental.activationStatus === "ACTIVATED") return jsonError("هذا الطلب مُفعّل مسبقاً", 409);
+      await revokeCard(rental.id);
       const [platRow] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
       const mode = normalizeDeliveryMode(platRow?.deliveryMode);
 
@@ -673,6 +685,7 @@ export async function POST(req: Request) {
       if (!acc) return jsonError("حساب غير موجود", 404);
       const active = await db.select({ id: rentals.id }).from(rentals).where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ACTIVE")));
       if (active.length && !b.force) return Response.json({ needsConfirmation: true, error: `للحساب ${active.length} اشتراك نشط. نقله للمحذوفات لن يوقف اشتراك العميل على المنصة لكنه سيخفي الحساب من المخزون. متابعة؟` }, { status: 409 });
+      await revokeCardsForAccount(accountId);
       await db.update(accounts).set({ isDeleted: true, deletedAt: now, deletedReason: String(b.reason || "بدون سبب مذكور") }).where(eq(accounts.id, accountId));
       await audit(user, "SOFT_DELETE", "accounts", accountId, `نقل ${acc.email} للمحذوفات — ${String(b.reason || "")}`);
       return Response.json({ ok: true });
@@ -732,6 +745,7 @@ export async function POST(req: Request) {
     }
     if (action === "restoreProfile") {
       const profileId = Number(b.profileId);
+      await revokeCardsForProfile(profileId);
       const reason = String(b.reason || "استرجاع يدوي للبيع").trim();
       const newPinRaw = b.newPin !== undefined ? String(b.newPin).trim() : undefined;
       const [prof] = await db.select().from(profiles).where(eq(profiles.id, profileId)).limit(1);
@@ -765,6 +779,7 @@ export async function POST(req: Request) {
 
     if (action === "restoreAccount") {
       const accountId = Number(b.accountId);
+      await revokeCardsForAccount(accountId);
       const reason = String(b.reason || "استرجاع الحساب يدprop للمخزون").trim();
       const newPassword = b.newPassword ? String(b.newPassword).trim() : undefined;
       const newPin = b.newPin !== undefined ? String(b.newPin).trim() : undefined;
@@ -805,6 +820,7 @@ export async function POST(req: Request) {
       const reason = String(b.reason || "تعذر توفير الرابط — تم إلغاء الطلب وإرجاع المبلغ للمحفظة");
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("طلب غير موجود", 404);
+      await revokeCard(rental.id);
       if (rental.status === "REJECTED" || rental.refundedAt) {
         return jsonError("تم إلغاء هذا الطلب أو إرجاعه مسبقاً", 400);
       }
@@ -872,6 +888,7 @@ export async function POST(req: Request) {
       if (!acc.expiryDate || new Date(acc.expiryDate) >= new Date()) return jsonError("هذا الحساب لم ينتهِ بعد — لا يمكن حذفه كمُنتهٍ", 409);
       const active = await db.select({ id: rentals.id }).from(rentals).where(and(eq(rentals.accountId, accountId), eq(rentals.status, "ACTIVE")));
       if (active.length) return jsonError("لا يمكن حذف حساب عليه اشتراكات نشطة — انتهِ أول", 409);
+      await revokeCardsForAccount(accountId);
       await db.update(accounts).set({ isDeleted: true, deletedAt: now, deletedReason: "حساب منتهي الصلاحية — نُقل للمحذوفات" }).where(eq(accounts.id, accountId));
       await audit(user, "EXPIRED_TO_TRASH", "accounts", accountId, "نقل حساب منتهي للمحذوفات");
       return Response.json({ ok: true, movedToTrash: true });
@@ -906,6 +923,8 @@ export async function POST(req: Request) {
       const reason = String(b.reason || "تعويض واستبدال بروفايل جديد للعميل");
       const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("الطلب أو الاشتراك غير موجود", 404);
+      if(!canManageInventory&&!canConfirmOrders)return jsonError("غير مصرح",403);
+      await revokeCard(rental.id);
 
       const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
       const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
@@ -1076,4 +1095,16 @@ export async function POST(req: Request) {
 
     return jsonError("إجراء غير معروف");
   } catch (e) { if (e instanceof Response) return e; console.error(e); return jsonError("خطأ في الخادم", 500); }
+}
+
+export async function POST(req: Request) {
+  if(!smartCardEnabled())return postImpl(req);
+  try {
+    await requireUser();
+    const b=await req.clone().json().catch(()=>({}));if(!["confirmPayment","rejectPayment","editRental","rollbackRental","archiveRental","restoreRental","hardDeleteRental","freeProfile","confirmPasswordChange","activateRental","moveToTrash","restore","permanentDelete","emptyTrash","restoreProfile","restoreAccount","cancelAndRefundToWallet","deleteExpired","compensateReplacement"].includes(String(b.action)))return postImpl(req);
+    return await withSmartCardLock(()=>postImpl(req));
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return Response.json({error:"تعذر تأمين عملية الاشتراك. حاول مرة أخرى."},{status:503});
+  }
 }

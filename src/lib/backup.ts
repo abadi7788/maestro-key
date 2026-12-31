@@ -105,7 +105,7 @@ export async function buildFullBackupPayload(): Promise<BackupPayload> {
       profiles: profs.length,
       rentals: rents.length,
       payments: cleanPays.length,
-      settings: sets.length,
+      settings: sets.filter(s=>!s.key.startsWith("smart_card_otp_")).length,
     },
     tables: {
       platforms: plats,
@@ -117,13 +117,13 @@ export async function buildFullBackupPayload(): Promise<BackupPayload> {
       profiles: profs,
       rentals: rents,
       payments: cleanPays,
-      settings: sets,
+      settings: sets.filter(s=>!s.key.startsWith("smart_card_otp_")),
       wallet_balances: wBals,
       walletBalances: wBals,
       wallet_transactions: wTxs,
       walletTransactions: wTxs,
-      whatsapp_logs: waLogs,
-      whatsappLogs: waLogs,
+      whatsapp_logs: waLogs.map(r=>r.kind==="ACTIVATION"?{...r,message:"[بيانات التفعيل الخاصة محفوظة في النظام]"}:r),
+      whatsappLogs: waLogs.map(r=>r.kind==="ACTIVATION"?{...r,message:"[بيانات التفعيل الخاصة محفوظة في النظام]"}:r),
     },
   };
 }
@@ -354,7 +354,7 @@ export async function restoreBackupPayload(raw: any): Promise<{
   const existingSettingKeys = new Set(existingSettings.map((s) => s.key));
   for (const row of t.settings || []) {
     const key = String(row.key || "").trim();
-    if (!key) continue;
+    if (!key || key.startsWith("smart_card_")) continue;
     if (existingSettingKeys.has(key)) {
       skipped.settings++;
     } else {

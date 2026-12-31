@@ -1,3 +1,5 @@
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, revokeCard } from "@/lib/smart-card-guard";
 import { db } from "@/db";
 import { accounts, profiles, customers, rentals, payments, platforms, walletBalances, paymentMethods } from "@/db/schema";
 import { and, asc, desc, eq, inArray, isNull, isNotNull, lt, ne, or, sql } from "drizzle-orm";
@@ -44,7 +46,7 @@ export async function GET(req: Request) {
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
 }
 
-export async function POST(req: Request) {
+async function postImpl(req: Request) {
   let walletDeducted = false;
   let chargedUserId: number | null = null;
   let chargedAmount = 0;
@@ -457,6 +459,7 @@ export async function POST(req: Request) {
         .orderBy(desc(rentals.createdAt));
       const renewable = candidates.find((r) => r.status === "ACTIVE") || candidates.find((r) => r.status === "ENDED");
 
+
       // ===== بحث تلقائي عن بديل شاغر من المخزون (عند تعذّر التجديد على نفس الحساب بعد انتهائه) =====
       const pickRenewalReplacement = async (): Promise<{ profileId: number; accountId: number } | null> => {
         if (!renewable) return null;
@@ -508,6 +511,7 @@ export async function POST(req: Request) {
         if (!moveProfileId && !moveAccountId) {
           return jsonError("اختر الحساب أو البروفايل الجديد الذي تريد نقل الاشتراك إليه", 400);
         }
+        await revokeCard(renewable.id);
 
         // 1) احجز الهدف الجديد أولاً (بروفايل يدوي أو حساب كامل)
         let newAcc: typeof accounts.$inferSelect | null = null;
@@ -645,6 +649,7 @@ export async function POST(req: Request) {
 
       // ===== تجديد على نفس الحساب والبروفايل (SAME — افتراضي) =====
       if (renewable && renewable.accountId && renewalMode !== "MOVE") {
+        await revokeCard(renewable.id);
         const [acc] = await db.select().from(accounts).where(eq(accounts.id, renewable.accountId)).limit(1);
         let prof: typeof profiles.$inferSelect | null = null;
         let stillHeld = false;
@@ -958,5 +963,17 @@ export async function POST(req: Request) {
     const errorMsg = e?.message || (typeof e === "string" ? e : "حدث خطأ غير متوقع أثناء حفظ العملية");
     console.error("[Sales Error Detailed]:", errorMsg, e);
     return jsonError(`خطأ أثناء حفظ العملية: ${errorMsg}`, 500);
+  }
+}
+
+export async function POST(req: Request) {
+  if(!smartCardEnabled())return postImpl(req);
+  try {
+    await requireUser();
+    const b=await req.clone().json().catch(()=>({})); if(b.mode==="NEW"||(Number(b.accountId)>0&&b.renewalMode!=="MOVE"))return postImpl(req);
+    return await withSmartCardLock(()=>postImpl(req));
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return Response.json({error:"تعذر تأمين عملية الاشتراك. حاول مرة أخرى."},{status:503});
   }
 }

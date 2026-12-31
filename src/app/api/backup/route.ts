@@ -1,3 +1,5 @@
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, revokeAllCards } from "@/lib/smart-card-guard";
 import { db, pool } from "@/db";
 import { customers, paymentMethods, payments, platforms, rentals, users } from "@/db/schema";
 import { desc, eq } from "drizzle-orm";
@@ -249,7 +251,7 @@ export async function GET(req: Request) {
   }
 }
 
-export async function POST(req: Request) {
+async function postImpl(req: Request) {
   try {
     await ensureSeeded();
     const admin = await requireAdmin();
@@ -267,6 +269,7 @@ export async function POST(req: Request) {
 
     if (action === "restore") {
       if (!b.backup) return jsonError("يرجى اختيار ملف نسخة احتياطية JSON صالح", 400);
+      await revokeAllCards();
       const summary = await restoreBackupPayload(b.backup);
       await audit(
         admin,
@@ -298,6 +301,7 @@ export async function POST(req: Request) {
 
       // استبدال كامل: مسح كل الجداول ثم إعادة إدراج محتوى النسخة المختارة.
       // (بدون CASCADE: يفشل صراحةً لو وُجد جدول مرتبط لم يُدرج هنا)
+      await revokeAllCards();
       await pool.query(
         `TRUNCATE TABLE payments, rentals, profiles, accounts, customers, platforms, payment_methods, users, settings, wallet_balances, wallet_transactions, whatsapp_logs, alerts, audit_logs, email_codes, push_subscriptions RESTART IDENTITY`
       );
@@ -337,5 +341,17 @@ export async function POST(req: Request) {
     if (e instanceof Response) return e;
     console.error("[api/backup POST] failed:", e);
     return jsonError(e instanceof Error ? e.message : "خطأ أثناء معالجة النسخة الاحتياطية", 500);
+  }
+}
+
+export async function POST(req: Request) {
+  if(!smartCardEnabled())return postImpl(req);
+  try {
+    await requireAdmin();
+    const b=await req.clone().json().catch(()=>({}));if(!["restore","restoreSnapshot"].includes(String(b.action)))return postImpl(req);
+    return await withSmartCardLock(()=>postImpl(req));
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return Response.json({error:"تعذر تأمين عملية الاشتراك. حاول مرة أخرى."},{status:503});
   }
 }

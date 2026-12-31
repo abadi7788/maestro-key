@@ -1,3 +1,7 @@
+import { requireSmartCardProof } from "@/lib/smart-card-auth";
+import { getOtpFlags, saveOtp, safeOtpLink } from "@/lib/smart-card-otp";
+import { smartCardEnabled } from "@/lib/smart-card-client";
+import { withSmartCardLock, revokeCardsForAccount } from "@/lib/smart-card-guard";
 import { db } from "@/db";
 import { accounts, profiles, platforms, rentals, customers } from "@/db/schema";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
@@ -33,6 +37,7 @@ export async function GET(req: Request) {
     ]);
 
     const ids = rows.map((r) => r.id);
+    const otpFlags = await getOtpFlags(ids);
     const [profs, relRentals, allRentalsCount] = ids.length
       ? await Promise.all([
           db.select().from(profiles).where(inArray(profiles.accountId, ids)).orderBy(profiles.profileNo),
@@ -74,6 +79,7 @@ export async function GET(req: Request) {
         const profList = profsByAccount.get(r.id) || [];
         return {
           ...r,
+          ...otpFlags.get(r.id),
           hasLicenseKey: Boolean(r.hasLicenseKey),
           profiles: profList,
           // مقاعد محسوبة ديناميكياً من صفوف البروفايلات الفعلية (غير المشغولة فعلياً فقط)
@@ -92,6 +98,8 @@ export async function POST(req: Request) {
     await ensureSeeded();
     const user = await requireAdmin();
     const b = await req.json().catch(() => ({}));
+    if(b.otpLink!==undefined){try{safeOtpLink(b.otpLink)}catch(e){return jsonError((e as Error).message)}}
+    if(b.needsCode===true||String(b.otpLink||"").trim()||b.clearOtpLink===true)await requireSmartCardProof(user);
     const platformId = Number(b.platformId);
     if (!platformId) return jsonError("اختر المنصة أولاً");
 
@@ -169,6 +177,7 @@ export async function POST(req: Request) {
       }
     }
 
+    await saveOtp(acc.id,b);
     const [plat] = await db.select({ name: platforms.name }).from(platforms).where(eq(platforms.id, platformId)).limit(1);
     await notifyAdmin({
       title: "إضافة حساب",
@@ -182,14 +191,19 @@ export async function POST(req: Request) {
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
 }
 
-export async function PUT(req: Request) {
+async function putImpl(req: Request) {
   try {
     await ensureSeeded();
     const user = await requireAdmin();
     const b = await req.json().catch(() => ({}));
     const id = Number(b.id);
+    if(b.otpLink!==undefined){try{safeOtpLink(b.otpLink)}catch(e){return jsonError((e as Error).message)}}
     const [acc] = await db.select().from(accounts).where(eq(accounts.id, id)).limit(1);
     if (!acc) return jsonError("حساب غير موجود", 404);
+    if(b.needsCode!==undefined||b.otpLink!==undefined||b.clearOtpLink===true){
+      const prev=(await getOtpFlags([id])).get(id);
+      if(String(b.otpLink||"").trim()||b.clearOtpLink===true||(b.needsCode!==undefined&&Boolean(b.needsCode)!==Boolean(prev?.needsCode)))await requireSmartCardProof(user);
+    }
     const patch: Partial<typeof accounts.$inferInsert> = { updatedAt: new Date() };
     if (b.email !== undefined) patch.email = String(b.email || "").trim() || null;
     if (b.password) patch.passwordEncrypted = encryptText(String(b.password));
@@ -215,6 +229,7 @@ export async function PUT(req: Request) {
     if (b.notes !== undefined) patch.notes = String(b.notes || "") || null;
     if (b.salePrice !== undefined) patch.salePrice = b.salePrice ? Number(b.salePrice) : null;
     if (b.platformId) patch.platformId = Number(b.platformId);
+    await revokeCardsForAccount(id);
     await db.update(accounts).set(patch).where(eq(accounts.id, id));
 
     // تحديث أسماء و PIN البروفايلات الخاصة بالحساب في قاعدة البيانات
@@ -249,9 +264,22 @@ export async function PUT(req: Request) {
       }
     }
 
+    await saveOtp(id,b);
     await refreshAccountStatus(id);
     await audit(user, "ACCOUNT_UPDATED", "accounts", id, `تعديل حساب ${acc.email || `#${id}`}${b.password ? " (مع كلمة المرور)" : ""}${Array.isArray(b.profilesList) ? " (تحديث البروفايلات والـ PIN)" : ""}`);
     triggerAutoTelegramBackupIfDue("نسخة احتياطية تلقائية كل 12 ساعة (بعد تعديل حساب)");
     return Response.json({ ok: true });
   } catch (e) { if (e instanceof Response) return e; return jsonError("خطأ في الخادم", 500); }
+}
+
+export async function PUT(req: Request) {
+  if(!smartCardEnabled())return putImpl(req);
+  try {
+    await requireAdmin();
+
+    return await withSmartCardLock(()=>putImpl(req));
+  } catch(e) {
+    if(e instanceof Response)return e;
+    return Response.json({error:"تعذر تأمين عملية الاشتراك. حاول مرة أخرى."},{status:503});
+  }
 }
