@@ -14,7 +14,8 @@ import { encryptText, decryptText, hashText } from "@/lib/crypto";
 import { ALLOWED_DURATIONS, addDays, cleanPhone, phoneVariants, formatDate, renderTemplate } from "@/lib/constants";
 import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
 import { normalizeDeliveryMode, lifetimeEndDate, type DeliveryMode } from "@/lib/delivery";
-import { notifyAdmin } from "@/lib/notify";
+import { notifyAdmin, type NotifyInput } from "@/lib/notify";
+import { receiptNotification } from "@/lib/push-contract";
 import { buildWhatsAppMessage } from "@/lib/whatsapp";
 import { uploadTempReceipt, deleteReceiptFromStorage, isStorageRef, isSupabaseStorageConfigured, parseDataUrlImage } from "@/lib/supabase-storage";
 import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
@@ -276,15 +277,22 @@ async function postImpl(req: Request) {
     const now = new Date();
     const paymentStatus = paymentType === "WALLET" ? "CONFIRMED" : "PENDING";
 
+    let receiptPaymentId:number|null=null;
+    async function notifySale(input?:NotifyInput) {
+      if(paymentType==="RECEIPT"&&receiptPaymentId!==null){
+        await notifyAdmin(receiptNotification(receiptPaymentId,amount));
+      }else if(input)await notifyAdmin(input);
+    }
     async function recordSalePayment(row: typeof payments.$inferInsert) {
       if(paymentType==="RECEIPT"){
         if(!receiptAssessment)throw new Error("بيانات السند غير مكتملة");
         const assessment=receiptAssessment;
         // Metadata is small text only, not an image. Save it atomically with the
         // existing YER price/payment; never substitute the OCR amount for that price.
-        await db.transaction(async tx=>{
+        receiptPaymentId=await db.transaction(async tx=>{
           const [saved]=await tx.insert(payments).values(row).returning({id:payments.id});
           await tx.insert(settings).values({key:RECEIPT_EVIDENCE_PREFIX+saved.id,value:JSON.stringify(assessment),updatedAt:new Date()}).returning({id:settings.id});
+          return saved.id;
         });
         return;
       }
@@ -361,7 +369,7 @@ async function postImpl(req: Request) {
         templateType: "SALE",
       });
 
-      await notifyAdmin({
+      await notifySale({
         title: paymentType === "WALLET" ? "تسليم يدوي (مدفوع بالمحفظة)" : "طلب تسليم يدوي بانتظار الاعتماد",
         body: `سجّل ${user.displayName || user.username} اشتراك ${customer.name} (${platform.name}) — ${paymentType === "WALLET" ? "خُصم من المحفظة" : "الطلب بانتظار اعتماد المدير"}`,
         kind: "MANUAL_SALE",
@@ -412,7 +420,7 @@ async function postImpl(req: Request) {
 
       await processWalletDeduction(rental.id, `طلب اشتراك: ${platform.name}`);
 
-      await notifyAdmin({
+      await notifySale({
         title: mode === "LINK_ONLY" ? "طلب رابط — بانتظار الإرسال" : "طلب جديد — بانتظار التفعيل",
         body: `${customer.name} (${platform.name}) — ${paymentType === "WALLET" ? "تم الدفع بالمحفظة" : "بانتظار السند"}`,
         kind: "ACTIVATION",
@@ -664,6 +672,7 @@ async function postImpl(req: Request) {
             moveKind === "AUTO"
               ? `تجديد مع بديل تلقائي من المخزون: من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`
               : `تجديد بنقل الاشتراك من حساب ${renewable.accountId ?? "-"} إلى الحساب ${newAcc.id}${newProf ? ` / بروفايل #${newProf.profileNo}` : ""}`);
+          await notifySale();
           return respondWithAccount(
             renewable.id, newAcc, newProf, newEnd, true,
             moveKind === "AUTO"
@@ -781,6 +790,7 @@ async function postImpl(req: Request) {
           if (acc.type === "FULL" && renKind === "CREDENTIALS") await db.update(accounts).set({ status: "RENTED" }).where(eq(accounts.id, acc.id));
           await audit(user, "RENEWAL_SAME", "rentals", renewable.id,
             `تجديد على نفس ${prof ? `البروفايل #${prof.profileNo}` : "الحساب"} — بدون خصم من المخزون${renewable.status === "ACTIVE" ? " (المتبقي أُضيف فوقه)" : ""}`);
+          await notifySale();
           return respondWithAccount(
             renewable.id, acc, prof, newEnd, true,
             "✅ تم التجديد على نفس الحساب/البروفايل — بدون خصم من المخزون"
@@ -956,7 +966,7 @@ async function postImpl(req: Request) {
         console.error("Low stock check error:", stockErr);
       }
 
-      await notifyAdmin({
+      await notifySale({
         title: paymentType === "WALLET" ? "طلب جديد مدفوع بالمحفظة" : "طلب جديد",
         body: `${customer.name} / ${platform.name} — ${paymentType === "WALLET" ? "تم الاعتماد الفوري" : "بانتظار تأكيد السند"}`,
         kind: "REQUEST",

@@ -2,9 +2,11 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
-import { ChevronDown, MessageCircle, Pencil, Plus, Search, Trash2, Users } from "lucide-react";
-import { api, cachedApi, fmtDate, getCached, invalidateCache, money, setCached, openWhatsApp } from "@/lib/client";
-import { Badge, Empty, Modal, Spinner, rentalBadge } from "@/components/ui";
+import { ChevronDown, Pencil, Plus, Search, Trash2, Users } from "lucide-react";
+import { api, cachedApi, fmtDate, getCached, invalidateCache, money, setCached } from "@/lib/client";
+import { Badge, Empty, Modal, Spinner } from "@/components/ui";
+
+import CustomerOverview from "@/components/CustomerOverview";
 
 const CUSTOMERS_URL = "/api/admin-data?view=customers";
 
@@ -23,7 +25,7 @@ export default function CustomersPage() {
   }, []);
   useEffect(() => { void load(false); }, [load]);
   useAutoRefresh(() => load(true), 25000);
-  const filtered = (rows || []).filter((c) => !q || `${c.name}${c.phone}`.includes(q));
+  const filtered = (rows || []).filter((c) => !q.trim() || `${c.name} ${c.phone}`.toLowerCase().includes(q.trim().toLowerCase()));
 
   function openAdd() { setEditing({}); setFName(""); setFPhone(""); setFNotes(""); setErr(""); setOk(""); }
   function openEdit(c: any) { setEditing(c); setFName(c.name); setFPhone(c.phone); setFNotes(c.notes || ""); setErr(""); setOk(""); }
@@ -50,7 +52,7 @@ export default function CustomersPage() {
     // Optimistic update
     const nextRows = isEdit
       ? (rows || []).map((c) => c.id === editing.id ? { ...c, name: trimmedName, phone: trimmedPhone, notes: trimmedNotes } : c)
-      : [{ id: tempId, name: trimmedName, phone: trimmedPhone, notes: trimmedNotes, rentals: [], totalPaid: 0, whatsapp: [] }, ...(rows || [])];
+      : [{ id: tempId, name: trimmedName, phone: trimmedPhone, notes: trimmedNotes, rentals: [], totalPaid: 0, payments: [], paymentSummary: {confirmed:0,pendingBank:0,approval:0,balanceDue:0,blockedPending:0}, whatsapp: [] }, ...(rows || [])];
     setRows(nextRows);
     setCached(CUSTOMERS_URL, { customers: nextRows });
     setEditing(null);
@@ -90,16 +92,17 @@ export default function CustomersPage() {
             const isOpen = open === c.id;
             return (
               <article key={c.id} className="card overflow-hidden">
-                <div className="flex items-center gap-1 pr-4">
-                  <button onClick={() => setOpen(isOpen ? null : c.id)} className="flex min-w-0 flex-1 flex-wrap items-center gap-3 p-4 text-right">
+                <div className="flex items-center gap-1 px-2 sm:pr-4">
+                  <button onClick={() => setOpen(isOpen ? null : c.id)} aria-expanded={isOpen} className="flex min-w-0 flex-1 flex-wrap items-center gap-2 p-2 text-right sm:gap-3 sm:p-4">
                     <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0e1526] font-black text-[#174ea6]">{c.name.slice(0, 1)}</span>
-                    <span className="min-w-[150px]">
-                      <span className="block truncate font-black">{c.name}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block break-words font-black">{c.name}</span>
                       <span className="text-xs font-bold text-slate-500" dir="ltr">{c.phone}</span>
                     </span>
-                    <span className="flex flex-wrap gap-1.5">
+                    <span className="flex min-w-0 w-full flex-wrap gap-1.5 sm:w-auto">
                       {active.length ? active.map((r: any) => <Badge key={r.id} tone="green">{r.isLifetime ? `${r.platformName} — دائم ♾️` : `${r.platformName} حتى ${fmtDate(r.endDate)}`}</Badge>) : <Badge>لا اشتراك نشط</Badge>}
-                      <Badge tone="gold">دفع إجمالاً: {money(c.totalPaid)}</Badge>
+                      {c.paymentSummary&&<Badge tone="gold">مؤكد: {money(c.paymentSummary.confirmed)}</Badge>}
+                      {c.paymentSummary?.balanceDue>0&&<Badge tone="amber">مستحق: {money(c.paymentSummary.balanceDue)}</Badge>}
                     </span>
                   </button>
                   <button onClick={() => openEdit(c)} title="تعديل بيانات العميل" className="mr-1 rounded-lg bg-white/[.06] p-2 text-slate-200 transition hover:bg-[#eaf3ff] hover:text-[#174ea6]"><Pencil size={16} /></button>
@@ -119,42 +122,9 @@ export default function CustomersPage() {
                       setBusy(false);
                     }
                   }} disabled={busy} title="نقل العميل إلى سلة المحذوفات" className="rounded-lg bg-red-500/15 p-2 text-red-300"><Trash2 size={16} /></button>
-                  <button onClick={() => setOpen(isOpen ? null : c.id)} className="rounded-lg p-2 text-slate-400"><ChevronDown size={19} className={`transition ${isOpen ? "rotate-180" : ""}`} /></button>
+                  <button onClick={() => setOpen(isOpen ? null : c.id)} aria-label={isOpen?"إغلاق ملف العميل":"فتح ملف العميل"} aria-expanded={isOpen} className="shrink-0 rounded-lg p-2 text-slate-400"><ChevronDown size={19} className={`transition ${isOpen ? "rotate-180" : ""}`} /></button>
                 </div>
-                {isOpen && (
-                  <div className="pop-in space-y-4 border-t border-dashed border-white/10 bg-white/[.04]/60 p-4">
-                    {c.notes && <div className="rounded-xl bg-[#eaf3ff] px-3 py-2 text-sm font-semibold text-[#174ea6]">📝 {c.notes}</div>}
-                    <div>
-                      <h4 className="mb-2 text-sm font-black">سجل الاشتراكات ({c.rentals.length})</h4>
-                      <div className="space-y-2">
-                        {c.rentals.map((r: any) => (
-                          <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[#101828] px-3 py-2.5 text-[13px] font-semibold shadow-sm">
-                            <span className="font-extrabold">{r.platformName}</span>{rentalBadge(r.status)}{r.deletedAt && <Badge tone="red">في المحذوفات</Badge>}
-                            <span className="text-slate-500">{r.isLifetime ? "اشتراك دائم ♾️" : <>{fmtDate(r.startDate)} ← {fmtDate(r.endDate)} ({r.durationDays} يوم)</>}{r.activationStatus === "ACTIVATED" ? " • ⚡ مُفعّل" : r.activationStatus === "PENDING" ? " • ⏳ بانتظار التفعيل" : ""}</span>
-                            <span dir="ltr" className="font-mono text-xs text-slate-400">{r.accountEmail}</span>
-                            {r.whatsappAlertSent && <Badge tone="blue">نُبّه واتساب ✓</Badge>}
-                          </div>
-                        ))}
-                        {c.rentals.length === 0 && <p className="font-bold text-slate-400">لا اشتراكات.</p>}
-                      </div>
-                    </div>
-                    {c.whatsapp.length > 0 && (
-                      <div>
-                        <h4 className="mb-2 text-sm font-black">سجل رسائل واتساب ({c.whatsapp.length})</h4>
-                        <div className="space-y-2">{c.whatsapp.slice(0, 5).map((w: any) => (
-                          <div key={w.id} className="rounded-xl bg-[#e7f6ec] px-3 py-2.5 text-xs font-semibold leading-relaxed text-slate-200">
-                            <Badge tone="green">{w.kind === "EXPIRY_WARNING" ? "تنبيه انتهاء" : w.kind === "SALE_DETAILS" ? "بيانات اشتراك" : "تجديد"} — {w.status}</Badge>
-                            <p className="mt-1.5 whitespace-pre-wrap">{w.message.slice(0, 220)}{w.message.length > 220 ? "…" : ""}</p>
-                          </div>
-                        ))}</div>
-                      </div>
-                    )}
-                    <div className="flex flex-wrap gap-2">
-                      <button type="button" onClick={() => openWhatsApp(c.phone, `مرحباً ${c.name} 👋 معك متجر مايسترو كي.`)} className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-4 py-2.5 text-sm font-extrabold text-white"><MessageCircle size={16} /> واتساب العميل</button>
-                      <Link href={`/sale?phone=${encodeURIComponent(c.phone)}`} className="btn-primary px-4 py-2.5 text-sm">بيع / تجديد لهذا العميل</Link>
-                    </div>
-                  </div>
-                )}
+                {isOpen && <CustomerOverview key={c.id} c={c} onRefresh={()=>void load(true)}/>}
               </article>
             );
           })}

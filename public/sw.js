@@ -1,5 +1,5 @@
-// maestro-sw-v13
-const STATIC_CACHE = "maestro-static-v13";
+// maestro-sw-v14
+const STATIC_CACHE = "maestro-static-v14";
 const OFFLINE_URL = "/offline.html";
 
 const PRECACHE_URLS = [
@@ -126,7 +126,7 @@ self.addEventListener("push", (event) => {
     icon: "/icons/icon-192x192.png",
     badge: "/icons/badge-72x72.png",
     tag: data.tag || "maestro-key-alert-" + Date.now(),
-    renotify: true,
+    renotify: false,
     vibrate: [250, 100, 250, 100, 250],
     requireInteraction: false,
     silent: false,
@@ -165,12 +165,14 @@ self.addEventListener("push", (event) => {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
 
-  const targetPath = event.notification.data?.href || "/inbox";
+  const rawTarget=event.notification.data?.href||"/inbox";
+  let targetPath="/inbox";
+  try {const parsed=new URL(rawTarget,self.location.origin);if(parsed.origin===self.location.origin)targetPath=parsed.pathname+parsed.search+parsed.hash;}catch{}
   const targetUrl = new URL(targetPath, self.location.origin).href;
 
   event.waitUntil(
     (async () => {
-      await clearAll();
+      // The clicked notification was closed above; leave other pending receipts visible.
       const clientList = await self.clients.matchAll({
         type: "window",
         includeUncontrolled: true,
@@ -180,7 +182,8 @@ self.addEventListener("notificationclick", (event) => {
         if (client.url.startsWith(self.location.origin) && "focus" in client) {
           try {
             if ("navigate" in client) {
-              await client.navigate(targetUrl);
+              const navigated=await client.navigate(targetUrl);
+              if(navigated)return await navigated.focus();
             }
           } catch {}
           client.postMessage({ type: "navigate", href: targetPath });
@@ -214,4 +217,23 @@ self.addEventListener("message", (e) => {
   if (e.data?.type === "clear-now") {
     e.waitUntil(clearAll());
   }
+});
+
+
+// Browsers that rotate a subscription while the app is closed can restore it
+// using the existing authenticated session. No polling or extra paid service.
+self.addEventListener("pushsubscriptionchange",(event)=>{
+  event.waitUntil((async()=>{
+    try{
+      const keyResponse=await fetch("/api/push",{credentials:"same-origin",cache:"no-store"});
+      if(!keyResponse.ok)return;
+      const {publicKey}=await keyResponse.json();
+      if(typeof publicKey!=="string"||!publicKey)return;
+      const encoded=(publicKey+"=".repeat((4-publicKey.length%4)%4)).replace(/-/g,"+").replace(/_/g,"/");
+      const applicationServerKey=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+      const sub=event.newSubscription||await self.registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey});
+      const response=await fetch("/api/push",{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},body:JSON.stringify(sub)});
+      if(!response.ok)return;
+    }catch{/* The next authenticated foreground open repairs enrollment. */}
+  })());
 });

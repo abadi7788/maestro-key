@@ -1,7 +1,8 @@
 import { db } from "@/db";
 import { alerts, pushSubscriptions } from "@/db/schema";
-import { eq } from "drizzle-orm";
-import { getCurrentUser, requireUser, jsonError } from "@/lib/auth";
+import { and, eq } from "drizzle-orm";
+import { allowedPushEndpoint } from "@/lib/push-contract";
+import { requireUser, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { getOrInitVapidKeys, sendPushToUsers } from "@/lib/push";
 
@@ -10,10 +11,8 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     await ensureSeeded();
-    const [keys, user] = await Promise.all([
-      getOrInitVapidKeys(),
-      getCurrentUser().catch(() => null),
-    ]);
+    const user = await requireUser();
+    const keys = await getOrInitVapidKeys();
 
     let deviceCount = 0;
     if (user) {
@@ -25,7 +24,8 @@ export async function GET() {
     }
 
     return Response.json({ publicKey: keys.publicKey, deviceCount });
-  } catch {
+  } catch (e) {
+    if(e instanceof Response)return e;
     return jsonError("فشل استخراج مفتاح الإشعارات", 500);
   }
 }
@@ -56,7 +56,8 @@ export async function POST(req: Request) {
         title,
         body: msgBody,
         href: "/inbox",
-        tag: `test-push-${Date.now()}`,
+        tag: `mk-alert-${alertRow?.id ?? Date.now()}`,
+        alertId: alertRow?.id,
       });
 
       return Response.json({
@@ -70,7 +71,7 @@ export async function POST(req: Request) {
     const p256dh = String(body?.keys?.p256dh || "").trim();
     const auth = String(body?.keys?.auth || "").trim();
 
-    if (!endpoint || !p256dh || !auth) {
+    if (!allowedPushEndpoint(endpoint) || !/^[A-Za-z0-9_-]{80,100}$/.test(p256dh) || !/^[A-Za-z0-9_-]{20,40}$/.test(auth)) {
       return jsonError("اشتراك الإشعار غير مكتمل");
     }
 
@@ -102,11 +103,11 @@ export async function POST(req: Request) {
 export async function DELETE(req: Request) {
   try {
     await ensureSeeded();
-    await requireUser();
+    const user=await requireUser();
     const body = await req.json().catch(() => ({}));
     const endpoint = String(body?.endpoint || "").trim();
     if (endpoint) {
-      await db.delete(pushSubscriptions).where(eq(pushSubscriptions.endpoint, endpoint));
+      await db.delete(pushSubscriptions).where(and(eq(pushSubscriptions.endpoint, endpoint),eq(pushSubscriptions.userId,user.id)));
     }
     return Response.json({ ok: true });
   } catch (e) {

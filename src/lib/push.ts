@@ -1,4 +1,6 @@
 import webpush from "web-push";
+import { createECDH } from "node:crypto";
+import { allowedPushEndpoint, stalePushStatus } from "./push-contract";
 import { db } from "@/db";
 import { pushSubscriptions, settings, users } from "@/db/schema";
 import { eq, inArray, or } from "drizzle-orm";
@@ -13,76 +15,45 @@ function isValidVapidPair(pub: string | undefined, priv: string | undefined): bo
   try {
     const pubBuf = Buffer.from(pub.trim(), "base64url");
     const privBuf = Buffer.from(priv.trim(), "base64url");
-    return pubBuf.length === 65 && privBuf.length === 32;
+    if(pubBuf.length!==65||privBuf.length!==32)return false;
+    const ecdh=createECDH("prime256v1");ecdh.setPrivateKey(privBuf);
+    return ecdh.getPublicKey().equals(pubBuf);
   } catch {
     return false;
   }
 }
 
+let initializing:Promise<{publicKey:string;privateKey:string}>|undefined;
+async function readVapidPair(query:Pick<typeof db,"select">=db){
+  const rows=await query.select({key:settings.key,value:settings.value}).from(settings)
+    .where(or(eq(settings.key,"vapid_public_key"),eq(settings.key,"vapid_private_key")));
+  return {publicKey:rows.find(r=>r.key==="vapid_public_key")?.value?.trim()||"",privateKey:rows.find(r=>r.key==="vapid_private_key")?.value?.trim()||""};
+}
 export async function getOrInitVapidKeys(): Promise<{ publicKey: string; privateKey: string }> {
-  if (isValidVapidPair(cachedPublicKey, cachedPrivateKey)) {
-    return { publicKey: cachedPublicKey, privateKey: cachedPrivateKey };
+  if(isValidVapidPair(cachedPublicKey,cachedPrivateKey))return {publicKey:cachedPublicKey,privateKey:cachedPrivateKey};
+  if(!initializing){
+    initializing=(async()=>{
+      const envPub=process.env.VAPID_PUBLIC_KEY?.trim(),envPriv=process.env.VAPID_PRIVATE_KEY?.trim();
+      let pair=isValidVapidPair(envPub,envPriv)?{publicKey:envPub!,privateKey:envPriv!}:await readVapidPair();
+      if(!isValidVapidPair(pair.publicKey,pair.privateKey)){
+        // Existing invalid or partial keys require an explicit repair, not an
+        // unannounced rotation which would invalidate every registered device.
+        if(pair.publicKey||pair.privateKey)throw new Error("Existing VAPID configuration is invalid");
+        const generated=webpush.generateVAPIDKeys();
+        await db.transaction(async tx=>{
+          await tx.insert(settings).values([
+            {key:"vapid_public_key",value:generated.publicKey},
+            {key:"vapid_private_key",value:generated.privateKey},
+          ]).onConflictDoNothing().returning({id:settings.id});
+        });
+        pair=await readVapidPair();
+      }
+      if(!isValidVapidPair(pair.publicKey,pair.privateKey))throw new Error("VAPID configuration is unavailable");
+      cachedPublicKey=pair.publicKey;cachedPrivateKey=pair.privateKey;ready=false;
+      return pair;
+    })().finally(()=>{initializing=undefined;});
   }
-
-  // 1. فحص متغيرات البيئة
-  const envPub = process.env.VAPID_PUBLIC_KEY?.trim();
-  const envPriv = process.env.VAPID_PRIVATE_KEY?.trim();
-  if (isValidVapidPair(envPub, envPriv)) {
-    cachedPublicKey = envPub!;
-    cachedPrivateKey = envPriv!;
-    ready = false;
-    return { publicKey: cachedPublicKey, privateKey: cachedPrivateKey };
-  }
-
-  // 2. فحص قاعدة البيانات في جدول settings مع التحقق الصارم من صلاحية الزوج
-  try {
-    const existing = await db
-      .select()
-      .from(settings)
-      .where(or(eq(settings.key, "vapid_public_key"), eq(settings.key, "vapid_private_key")));
-
-    const pub = existing.find((s) => s.key === "vapid_public_key")?.value?.trim();
-    const priv = existing.find((s) => s.key === "vapid_private_key")?.value?.trim();
-
-    if (isValidVapidPair(pub, priv)) {
-      cachedPublicKey = pub!;
-      cachedPrivateKey = priv!;
-      return { publicKey: cachedPublicKey, privateKey: cachedPrivateKey };
-    }
-
-    // 3. توليد زوج مفاتيح VAPID سليم وإصلاح أي قيم قديمة تالفة في settings
-    const newKeys = webpush.generateVAPIDKeys();
-    cachedPublicKey = newKeys.publicKey;
-    cachedPrivateKey = newKeys.privateKey;
-    ready = false;
-
-    await db
-      .insert(settings)
-      .values({ key: "vapid_public_key", value: newKeys.publicKey })
-      .onConflictDoUpdate({
-        target: settings.key,
-        set: { value: newKeys.publicKey, updatedAt: new Date() },
-      })
-      .catch(() => {});
-
-    await db
-      .insert(settings)
-      .values({ key: "vapid_private_key", value: newKeys.privateKey })
-      .onConflictDoUpdate({
-        target: settings.key,
-        set: { value: newKeys.privateKey, updatedAt: new Date() },
-      })
-      .catch(() => {});
-
-    return { publicKey: cachedPublicKey, privateKey: cachedPrivateKey };
-  } catch (e) {
-    console.error("VAPID init error:", e);
-    const fallback = webpush.generateVAPIDKeys();
-    cachedPublicKey = fallback.publicKey;
-    cachedPrivateKey = fallback.privateKey;
-    ready = false;
-    return fallback;
-  }
+  return initializing;
 }
 
 async function ensure(): Promise<boolean> {
@@ -99,7 +70,7 @@ async function ensure(): Promise<boolean> {
     return true;
   } catch (err) {
     ready = false;
-    console.error("Failed to ensure webpush VAPID details:", err);
+    console.error("Failed to configure Web Push credentials");
     return false;
   }
 }
@@ -113,7 +84,7 @@ export type PushSendSummary = {
 
 export async function sendPushToUsers(
   userIds: number[],
-  payload: { title: string; body: string; href?: string; tag?: string }
+  payload: { title: string; body: string; href?: string; tag?: string; alertId?: number }
 ): Promise<PushSendSummary> {
   const ok = await ensure();
   if (!ok || !userIds.length) {
@@ -137,6 +108,7 @@ export async function sendPushToUsers(
   await Promise.all(
     subs.map(async (sub) => {
       try {
+        if(!allowedPushEndpoint(sub.endpoint)){failed++;errors.push("عنوان إشعارات غير مدعوم");return;}
         await webpush.sendNotification(
           {
             endpoint: sub.endpoint,
@@ -146,6 +118,7 @@ export async function sendPushToUsers(
           {
             urgency: "high", // ضروري جداً لإيقاظ هواتف أندرويد وآيفون وإظهار الإشعار الفوري في الخلفية
             TTL: 60 * 60 * 24,
+            timeout: 8000,
             topic: payload.tag ? String(payload.tag).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) : undefined,
           }
         );
@@ -153,13 +126,13 @@ export async function sendPushToUsers(
       } catch (err: any) {
         failed++;
         const status = Number(err?.statusCode || 0);
-        const msg = String(err?.body || err?.message || status || "Push error");
-        errors.push(`HTTP ${status || "?"}: ${msg.slice(0, 120)}`);
-        // حذف الاشتراكات المنتهية أو غير المطابقة لمفتاح VAPID حتى يعاد تسجيلها تلقائياً
-        if (status === 400 || status === 401 || status === 403 || status === 404 || status === 410) {
+        errors.push(`HTTP ${status || "?"}: تعذر تسليم الإشعار`);
+        // Only definitive gone/invalid subscription responses warrant deletion.
+        // Authentication/temporary provider errors must not drop registered phones.
+        if (stalePushStatus(status)) {
           await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id)).catch(() => {});
         } else {
-          console.warn("[webpush] send error:", status || msg);
+          console.warn("[webpush] send error:", status || "network");
         }
       }
     })

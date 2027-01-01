@@ -8,6 +8,7 @@ import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, openWha
 import { Badge, Empty, Modal, ReceiptButton, RenewalReminderButton, Spinner } from "@/components/ui";
 
 import { expiryReminderEligible } from "@/lib/expiry-reminder";
+import { receiptTarget } from "@/lib/push-contract";
 
 const RENTALS_URL = "/api/rentals?view=all";
 const ACCOUNTS_URL = "/api/accounts";
@@ -21,18 +22,34 @@ export default function InboxPage() {
   const [activating, setActivating] = useState<number | null>(null);
   const [actForm, setActForm] = useState({ email: "", password: "", link: "", pin: "", note: "" });
   const [lastActivation, setLastActivation] = useState<any>(null);
+  const [targetPayment,setTargetPayment]=useState<number|null>(null);
+  const [targetReady,setTargetReady]=useState(false);
+  useEffect(()=>{setTargetPayment(receiptTarget(window.location.search));},[]);
 
   const load = useCallback(async (force = false) => {
+    const target=receiptTarget(window.location.search);
     const [r, a] = await Promise.all([
-      cachedApi(RENTALS_URL, undefined, { force }).catch(() => null),
+      cachedApi(RENTALS_URL, undefined, { force:force||target!==null }).catch(() => null),
       cachedApi(ACCOUNTS_URL, undefined, { force }).catch(() => null),
     ]);
-    if (r?.rentals) setRentals(r.rentals);
-    else if (!rentals) setRentals([]);
+    if (r?.rentals) {
+      let rows:any[]=r.rentals;
+      if(target!==null&&!rows.some(x=>x.payments?.some((p:any)=>p.id===target))){
+        const exact=await api(RENTALS_URL+"&paymentId="+target).catch(()=>null);
+        if(exact?.rentals)rows=[...exact.rentals,...rows.filter(x=>!exact.rentals.some((e:any)=>e.id===x.id))];
+      }
+      setRentals(rows);
+      if(target!==null)setTargetReady(true);
+    }else if (!rentals)setRentals([]);
     if (a?.accounts) setAccounts(a.accounts);
   }, []);
   useEffect(() => { void load(false); }, [load]);
   useAutoRefresh(() => load(true), 25000);
+  useEffect(()=>{
+    if(!targetReady||targetPayment===null)return;
+    const t=setTimeout(()=>document.getElementById("payment-"+targetPayment)?.scrollIntoView({block:"center",behavior:"smooth"}),100);
+    return ()=>clearTimeout(t);
+  },[targetReady,targetPayment]);
 
   // تصفير العداد وتزامن الحالة فور الدخول لصفحة التنبيهات
   useEffect(() => {
@@ -218,7 +235,7 @@ export default function InboxPage() {
       )}
 
       {/* Pending activation (on-demand orders) */}
-      <section>
+      <section id="pending-activation" className="scroll-mt-24">
         <h2 className="mb-3 flex items-center gap-2 font-black"><ScanLine className="text-[#fbbf24]" size={20} /> طلبات بانتظار التفعيل ({pendingActivation.length})</h2>
         {pendingActivation.length === 0 ? <p className="card p-4 font-bold text-slate-500">لا يوجد.</p> : (
           <div className="space-y-3">
@@ -310,7 +327,7 @@ export default function InboxPage() {
       </section>
 
       {/* Ended - profile removals */}
-      <section>
+      <section id="expired-actions" className="scroll-mt-24">
         <h2 className="mb-3 flex items-center gap-2 font-black"><UserMinus className="text-red-300" size={20} /> انتهت فترتهم — أزلهم من البروفايل يدوياً ({endedProfile.length})</h2>
         {endedProfile.length === 0 ? <p className="card p-4 font-bold text-slate-500">لا يوجد.</p> : (
           <div className="space-y-2.5">{endedProfile.map((r) => (
@@ -354,7 +371,7 @@ export default function InboxPage() {
       )}
 
       {/* Ended - full / password changes */}
-      <section>
+      <section id="password-actions" className="scroll-mt-24">
         <h2 className="mb-3 flex items-center gap-2 font-black"><KeyRound className="text-[#2563eb]" size={20} /> حسابات بانتظار تغيير كلمة المرور ({needsPw.length})</h2>
         {needsPw.length === 0 ? <p className="card p-4 font-bold text-slate-500">لا يوجد.</p> : (
           <div className="space-y-2.5">{needsPw.map((a) => {
@@ -391,17 +408,18 @@ export default function InboxPage() {
 
       {rentals.some(r=>r.payments.some((p:any)=>p.creditNeedsApproval)) && <Link href="/debts" className="card flex items-center gap-3 p-4 font-black text-amber-300"><ReceiptText size={20}/> طلبات بيع آجل تنتظر اعتمادك</Link>}
       {/* Pending receipts */}
-      <section>
+      <section id="pending-receipts" className="scroll-mt-24">
+        {targetPayment!==null&&targetReady&&!pendingPays.some(p=>p.id===targetPayment)&&<div className="mb-3 rounded-xl border border-slate-500/30 bg-white/5 p-3 text-sm text-slate-300">السند المطلوب لم يعد بانتظار الاعتماد أو غير متاح. راجع سجل المبيعات للتأكد.</div>}
         <h2 className="mb-3 flex items-center gap-2 font-black"><ReceiptText className="text-[#174ea6]" size={20} /> سندات تنتظر مراجعتك ({pendingPays.length})</h2>
         {pendingPays.length === 0 ? <p className="card p-4 font-bold text-slate-500">لا يوجد.</p> : (
           <div className="space-y-2.5">{pendingPays.map((p: any) => (
-            <div key={p.id} className="card flex flex-wrap items-center gap-3 p-4 text-sm">
+            <div key={p.id} id={"payment-"+p.id} className={`card scroll-mt-24 flex flex-wrap items-center gap-3 p-4 text-sm ${targetPayment===p.id?"ring-2 ring-[#2f7bff]":""}`}>
               <div className="min-w-[180px] flex-1">
                 <span className="font-extrabold">{p.rental.customerName}</span> — {p.rental.platformName}
                 <div className="text-[13px] font-semibold text-slate-500">🏦 {p.bankName} • <span dir="ltr" className="font-mono">{p.transactionRef}</span> • باع: {p.rental.sellerName}</div>
                 <ReceiptAssessmentSummary assessment={p.receiptAssessment} price={p.amount}/>
               </div>
-              <ReceiptButton paymentId={p.id} />
+              <ReceiptButton paymentId={p.id} autoOpen={targetReady&&targetPayment===p.id} />
               <button disabled={busy} onClick={() => act({ action: "confirmPayment", paymentId: p.id }, "تم تأكيد السند")} className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-extrabold text-white"><Check size={14} /> تأكيد</button>
               <button disabled={busy} onClick={() => { setRejectFor(p); setRejectReason(""); }} className="inline-flex items-center gap-1 rounded-lg bg-red-600 px-3 py-2 text-xs font-extrabold text-white hover:bg-red-700"><X size={14} /> رفض</button>
             </div>

@@ -71,6 +71,8 @@ export default function AlertWatcher() {
   const primed = useRef(false);
   const timers = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   const historyRef = useRef<AlertItem[]>([]);
+  const lastPushSync=useRef(0);
+  const pushSyncInFlight=useRef(false);
 
   useEffect(() => {
     historyRef.current = history;
@@ -181,7 +183,8 @@ export default function AlertWatcher() {
     const keyRes = await fetch("/api/push", { cache: "no-store" });
     const keyData = await keyRes.json().catch(() => ({}));
     const publicKey = String(keyData?.publicKey || "").trim();
-    if (!publicKey) {
+    if (!keyRes.ok || !/^[A-Za-z0-9_-]{87}$/.test(publicKey)) {
+      setReady(false);
       return { ok: false, reason: "تعذر جلب مفتاح الإشعارات من الخادم" };
     }
 
@@ -189,7 +192,8 @@ export default function AlertWatcher() {
     if (sub) {
       const existingKey = arrayBufferToBase64Url(sub.options?.applicationServerKey);
       if (existingKey && existingKey !== publicKey) {
-        await sub.unsubscribe().catch(() => {});
+        const removed=await sub.unsubscribe().catch(()=>false);
+        if(!removed)return {ok:false,reason:"تعذر تحديث تسجيل الجهاز؛ أعد المحاولة"};
         sub = null;
       }
     }
@@ -214,6 +218,7 @@ export default function AlertWatcher() {
     try {
       localStorage.setItem(ON_KEY, "1");
     } catch {}
+    lastPushSync.current=Date.now();
     setReady(true);
     setNudgeDismissed(true);
     return { ok: true };
@@ -320,13 +325,16 @@ export default function AlertWatcher() {
       }
     } catch {}
 
-    void ensurePushSubscription(false);
+    const repairPush=()=>{
+      if(typeof window==="undefined"||!("Notification" in window)||Notification.permission!=="granted"||pushSyncInFlight.current)return;
+      if(Date.now()-lastPushSync.current<10*60*1000)return;
+      lastPushSync.current=Date.now();pushSyncInFlight.current=true;
+      void ensurePushSubscription(false).then(res=>{if(!res.ok)setReady(false);}).catch(()=>setReady(false)).finally(()=>{pushSyncInFlight.current=false;});
+    };
+    repairPush();
 
     const clearBadge = async () => {
       try {
-        const reg = await navigator.serviceWorker?.ready;
-        const notes = await reg?.getNotifications();
-        notes?.forEach((n) => n.close());
         if ("clearAppBadge" in navigator) {
           await (navigator as unknown as { clearAppBadge: () => Promise<void> }).clearAppBadge();
         }
@@ -343,7 +351,7 @@ export default function AlertWatcher() {
           body: a.body,
           icon: "/icons/icon-192x192.png",
           badge: "/icons/badge-72x72.png",
-          tag: `maestro-key-${a.id}`,
+          tag: `mk-alert-${a.id}`,
           silent: false,
           data: { href: a.href || "/inbox" },
         });
@@ -430,10 +438,12 @@ export default function AlertWatcher() {
     const onVis = () => {
       if (document.visibilityState === "visible") {
         void clearBadge();
+        repairPush();
         void tick();
       }
     };
     const onFocus = () => {
+      repairPush();
       void tick();
     };
     const onPing = () => {

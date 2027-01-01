@@ -53,13 +53,14 @@ export const ADMIN_ONLY_PATHS = [
   "/rentals",
   "/customers",
   "/debts",
+  "/reports",
   "/trash",
   "/audit",
   "/settings",
 ] as const;
 
 export function isAdminOnlyPath(pathname: string): boolean {
-  const p = String(pathname || "");
+  const p = String(pathname || "").split(/[?#]/,1)[0];
   return ADMIN_ONLY_PATHS.some((base) => p === base || p.startsWith(base + "/"));
 }
 

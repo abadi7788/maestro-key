@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   LayoutDashboard, ShoppingCart, BellRing, Boxes, ReceiptText, Users, Trash2,
   Settings, ScrollText, LogOut, History, Menu, X, ShieldCheck, RefreshCcw, Wallet,
-  KeyRound, UserPen, Camera, Loader2
+  KeyRound, UserPen, Camera, Loader2, ChartNoAxesCombined
 } from "lucide-react";
 
 import {
@@ -37,6 +37,7 @@ const NAV: NavItem[] = [
   { href: "/rentals", label: "المبيعات والسندات", icon: <ReceiptText size={20} />, adminOnly: true },
   { href: "/customers", label: "العملاء", icon: <Users size={20} />, adminOnly: true },
   { href: "/debts", label: "المستحقات", icon: <Wallet size={20} />, adminOnly: true },
+  { href: "/reports", label: "التقارير المالية", icon: <ChartNoAxesCombined size={20} />, adminOnly: true },
   { href: "/trash", label: "سلة المحذوفات", icon: <Trash2 size={20} />, adminOnly: true },
   { href: "/my-sales", label: "طلباتي", icon: <History size={20} />, mobile: true },
   { href: "/audit", label: "سجل التدقيق", icon: <ScrollText size={20} />, adminOnly: true },
@@ -173,29 +174,38 @@ export default function Shell({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    fetchMe(true).then(async (u) => {
-      if (cancelled) return;
-      if (!u) {
-        clearClientCache();
-        router.replace("/login");
-        return;
-      }
-      setMe(u);
-      setLoading(false);
-      if (isAdminRole(u.role) && pathname !== "/inbox") {
-        try {
-          const badge = await api<{ inboxCount: number }>(BADGE_URL);
-          if (!cancelled) {
-            const cnt = badge?.inboxCount ?? 0;
-            setCached(BADGE_URL, { inboxCount: cnt });
-            setInboxCount(cnt);
-          }
-        } catch {}
-      }
-    });
-    return () => { cancelled = true; };
-    // Run on mount only — avoids re-querying /api/auth + dashboard on every tab navigation
+    let cancelled=false;
+    let retry:ReturnType<typeof setTimeout>|undefined;
+    let checking=false;
+    async function checkSession(){
+      if(cancelled||checking)return;
+      checking=true;
+      if(retry)clearTimeout(retry);
+      try{
+        // Only a genuine authentication rejection is a reason to log out.
+        // A lost connection/temporary backend error leaves the session intact.
+        const result=await api<{user:Me}>("/api/auth");
+        if(cancelled)return;
+        const u=result.user;
+        if(!u)throw new Error("تعذر التحقق من الجلسة");
+        broadcastMeUpdate(u);setMe(u);setLoading(false);
+        if(isAdminRole(u.role)&&pathname!=="/inbox"){
+          try{const badge=await api<{inboxCount:number}>(BADGE_URL);
+            if(!cancelled){const cnt=badge?.inboxCount??0;setCached(BADGE_URL,{inboxCount:cnt});setInboxCount(cnt);}
+          }catch{}
+        }
+      }catch(e:any){
+        if(cancelled)return;
+        if(e?.status===401||e?.status===403){
+          clearClientCache();router.replace("/login?next="+encodeURIComponent(window.location.pathname+window.location.search));
+        }else retry=setTimeout(()=>void checkSession(),8000);
+      }finally{checking=false;}
+    }
+    void checkSession();
+    const onOnline=()=>void checkSession();
+    window.addEventListener("online",onOnline);
+    return ()=>{cancelled=true;if(retry)clearTimeout(retry);window.removeEventListener("online",onOnline);};
+    // Run on mount only; retry only when verification is unavailable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -269,6 +279,17 @@ export default function Shell({ children }: { children: ReactNode }) {
     : visibleItems.filter((n) => ["/sale", "/renewals", "/my-sales", "/dashboard"].includes(n.href));
 
   async function logout() {
+    // Explicit logout is different from simply closing the app: stop this
+    // device's private store notifications before another person can use it.
+    try{
+      const reg=await navigator.serviceWorker?.getRegistration();
+      const subscription=await reg?.pushManager.getSubscription();
+      if(subscription){
+        const removal=fetch("/api/push",{method:"DELETE",headers:{"content-type":"application/json"},body:JSON.stringify({endpoint:subscription.endpoint})}).catch(()=>{});
+        await subscription.unsubscribe().catch(()=>false);
+        await Promise.race([removal,new Promise(resolve=>setTimeout(resolve,1500))]);
+      }
+    }catch{}
     clearClientCache();
     await api("/api/auth", { method: "POST", body: JSON.stringify({ action: "logout" }) }).catch(() => {});
     router.replace("/login");

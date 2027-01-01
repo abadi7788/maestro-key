@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import {
@@ -9,6 +9,18 @@ import {
 import { api, cachedApi, fetchMe, fmtDate, formatSeatsCount, getCached, getCachedMe, money, subscribeMe, type Me } from "@/lib/client";
 import { isAdminRole } from "@/lib/roles";
 import { PlatformLogo, Spinner, StatCard, DueCard, rentalBadge, paymentBadge } from "@/components/ui";
+
+function TodayAction({href,label,value,detail,icon,tone}:{href:string;label:string;value:number|null|undefined;detail:string;icon:ReactNode;tone:string}){
+  const count=typeof value==="number"&&Number.isFinite(value)?value:null;
+  return <Link href={href} className="group flex min-w-0 items-start gap-3 rounded-2xl border border-white/10 bg-white/[.035] p-3 text-white transition hover:border-white/25 hover:bg-white/[.07] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#2f7bff] sm:p-4">
+    <span className={`shrink-0 rounded-xl p-2.5 ${tone}`}>{icon}</span>
+    <div className="min-w-0 flex-1">
+      <div className="flex items-center justify-between gap-2"><span className="text-sm font-black leading-tight">{label}</span><ArrowLeft size={16} className="shrink-0 text-slate-400 group-hover:text-white"/></div>
+      <div className="mt-2 text-2xl font-black leading-none tabular-nums">{count===null?"—":count.toLocaleString("ar-YE")}</div>
+      <p className="mt-2 break-words text-xs font-semibold leading-relaxed text-slate-400">{detail}</p>
+    </div>
+  </Link>;
+}
 
 export default function DashboardPage() {
 
@@ -76,7 +88,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-2 text-[#174ea6]"><KeyRound size={20} /><span className="text-sm font-extrabold">متجر مايسترو كي</span></div>
             <h1 className="mt-2 text-2xl font-black sm:text-3xl">أهلاً {me.displayName} 👋</h1>
             <p className="mt-1 max-w-xl text-sm font-semibold leading-relaxed text-slate-600">
-              {isAdminRole(me.role) ? "عندك كل الصلاحيات: المخزون، مراجعة السندات، إجراءات الانتهاء، المحذوفات، وسجل التدقيق." : "واجهتك للبيع والتجديد فقط. اربط كل عملية بسند — وسيظهر لك الحساب المسحوب فوراً لإرساله للعميل."}
+              {isAdminRole(me.role) ? "راجع أهم إجراءات اليوم من مكان واحد، وتابع مبيعاتك ومخزونك." : "تابع تجديدات عملائك ومبيعاتك وابدأ عملية بيع جديدة بسهولة."}
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -85,47 +97,32 @@ export default function DashboardPage() {
           </div>
         </div>
         {jobMsg && <div className="mt-4 rounded-xl bg-emerald-500/100/15 px-4 py-3 text-sm font-bold text-emerald-200">✓ {jobMsg}</div>}
-        {/* availability strip */}
-        <div className="no-scrollbar mt-6 flex gap-2.5 overflow-x-auto pb-1">
-          {meta.platforms.map((p: any) => {
-            const slots = meta.availability?.[p.id]?.slots ?? 0;
-            return (
-              <div key={p.id} className="flex shrink-0 items-center gap-2.5 rounded-2xl bg-white5 px-3.5 py-2.5">
-                <PlatformLogo src={p.imageUrl} name={p.name} color={p.color} size={36} />
-                <div><div className="text-xs font-extrabold leading-none">{p.name}</div><div className={`mt-1 text-[11px] font-bold ${slots ? "text-emerald-300" : "text-red-300"}`}>{slots ? formatSeatsCount(slots, true) : "لا يوجد متاح"}</div></div>
-              </div>
-            );
-          })}
-        </div>
+
       </div>
 
       {isAdminRole(me.role) && s && (
         <>
-          {(s.endedRentals > 0 || s.pendingPayments > 0 || s.needsPasswordChange > 0) && (
-            <Link href="/inbox" className="flex items-center gap-3 rounded-3xl border-2 border-red-200 bg-red-500/10 p-4.5 px-5 py-4 transition hover:bg-red-100">
-              <span className="rounded-2xl bg-red-600 p-3 text-white"><BellRing size={22} /></span>
-              <div className="flex-1">
-                <div className="font-black text-red-300">عندك إجراءات بانتظارك</div>
-                <div className="text-sm font-semibold text-red-300">{s.endedRentals} اشتراك انتهى • {s.pendingPayments} سند للمراجعة • {s.needsPasswordChange} حساب يحتاج تغيير كلمة مرور</div>
-              </div>
-              <ArrowLeft className="text-red-500" />
-            </Link>
-          )}
-          <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-            <StatCard label="اشتراكات نشطة" value={s.activeRentals} sub={`${s.endingIn3Days ?? 0} تنتهي خلال ٣ أيام`} icon={<CheckCircle2 size={20} />} tone="bg-emerald-100 text-emerald-300" />
+          <section aria-labelledby="today-work" className="rounded-3xl border border-white/10 bg-[#0c1426] p-4 sm:p-6">
+            <div className="mb-4"><h2 id="today-work" className="flex items-center gap-2 text-lg font-black text-white sm:text-xl"><BellRing size={21} className="text-[#2f7bff]"/> عمل اليوم</h2><p className="mt-1 text-xs font-semibold text-slate-400">اضغط على أي بطاقة للانتقال مباشرة إلى الإجراء المطلوب.</p></div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <TodayAction href="/inbox#pending-receipts" label="سندات بانتظار الاعتماد" value={s.pendingReceiptApprovals} detail="راجع السندات وأكّدها أو ارفضها" icon={<ReceiptText size={20}/>} tone="bg-amber-500/15 text-amber-300"/>
+              <TodayAction href="/renewals" label="تجديدات خلال ٣ أيام" value={s.endingIn3Days} detail="تذكير العملاء قبل انتهاء الاشتراك" icon={<RefreshCcw size={20}/>} tone="bg-blue-500/15 text-blue-300"/>
+              <TodayAction href="/inbox#expired-actions" label="اشتراكات منتهية" value={s.endedRentals} detail="مراجعة وإغلاق الاشتراكات المنتهية" icon={<AlarmClock size={20}/>} tone="bg-red-500/15 text-red-300"/>
+              <TodayAction href="/debts" label="المستحقات والبيع الآجل" value={s.outstandingDebtCustomers} detail={typeof s.pendingDebtApprovals==="number"?`عملاء عليهم مبالغ • ${s.pendingDebtApprovals.toLocaleString("ar-YE")} طلب آجل للاعتماد`:"متابعة الأقساط واعتماد البيع الآجل"} icon={<Wallet size={20}/>} tone="bg-purple-500/15 text-purple-300"/>
+              <TodayAction href="/inbox#pending-activation" label="طلبات بانتظار التفعيل" value={s.pendingActivations} detail="إكمال طلبات التفعيل" icon={<Clock size={20}/>} tone="bg-amber-500/15 text-amber-300"/>
+              <TodayAction href="/inbox#password-actions" label="تغيير كلمة المرور" value={s.needsPasswordChange} detail="تأمين الحسابات قبل إعادة البيع" icon={<KeyRound size={20}/>} tone="bg-slate-500/15 text-slate-300"/>
+            </div>
+          </section>
+          <section aria-labelledby="dashboard-stats">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2"><h2 id="dashboard-stats" className="flex items-center gap-2 text-lg font-black"><TrendingUp size={20} className="text-[#2563eb]"/> إحصائيات المتجر</h2><Link href="/reports" className="btn-ghost text-sm">التقارير المالية ←</Link></div>
+            <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <StatCard label="اشتراكات نشطة" value={s.activeRentals} sub="الاشتراكات السارية الآن" icon={<CheckCircle2 size={20} />} tone="bg-emerald-100 text-emerald-300" />
             <StatCard label="حسابات في المخزون" value={s.accountsTotal} sub={`${s.accountsAvailable} متاح • ${s.accountsRented} مؤجَّر بالكامل`} icon={<Boxes size={20} />} tone="bg-sky-100 text-[#174ea6]" />
             <StatCard label="إيرادات مؤكدة" value={money(s.revenueConfirmed)} sub={`${money(s.revenuePending)} بانتظار التأكيد`} icon={<Wallet size={20} />} tone="bg-[#eaf3ff] text-[#2563eb]" />
             <StatCard label="العملاء" value={s.customers} sub={`مبيعات اليوم: ${s.todaySales}`} icon={<Users size={20} />} tone="bg-violet-100 text-violet-700" />
-            <StatCard label="اشتراكات انتهت" value={s.endedRentals} sub="تحتاج إزالة بروفايل أو تغيير كلمة مرور" icon={<AlarmClock size={20} />} tone="bg-red-100 text-red-300" />
-            <StatCard label="سندات للمراجعة" value={s.pendingPayments} sub="راجع واعتمد أو ارفض" icon={<ReceiptText size={20} />} tone="bg-amber-100 text-amber-700" />
             <StatCard label="حسابات توشك صلاحيتها" value={s.accountsExpiringSoon} sub="صلاحية الحساب نفسه تنتهي خلال 30 يوم" icon={<ShieldAlert size={20} />} tone="bg-orange-100 text-orange-700" />
-            <StatCard label="بانتظار تغيير كلمة مرور" value={s.needsPasswordChange} sub="لن تُباع قبل تغيير كلمتها يدوياً" icon={<KeyRound size={20} />} tone="bg-slate-200 text-slate-200" />
-          </div>
-
-          <Link href="/debts" className="card flex items-center gap-4 p-4 transition hover:bg-white/[.06]">
-            <span className="rounded-2xl bg-purple-500/15 p-3 text-purple-300"><Wallet size={24}/></span>
-            <div className="flex-1"><div className="font-black text-white">المستحقات والبيع الآجل</div><div className="text-xs font-semibold text-slate-400">اعتماد الآجل، الأقساط، ومتابعة ديون العملاء</div></div>
-            <ArrowLeft size={20}/></Link>
+            </div>
+          </section>
 
           {/* التحقق المالي والحسابي اليومي للمدير (Daily Financial Reconciliation) */}
           {data?.dailyReconciliation && (
@@ -226,6 +223,17 @@ export default function DashboardPage() {
 
       {!isAdminRole(me.role) && (
         <section className="space-y-4">
+          <div className="rounded-3xl border border-white/10 bg-[#0c1426] p-4 sm:p-6">
+          <div className="mb-3 flex items-center justify-between pt-2">
+            <h2 className="flex items-center gap-2 text-lg font-black"><RefreshCcw size={20} className="text-[#2563eb]" /> عمل اليوم — تجديدات مستحقة ({due.length})</h2>
+            <Link href="/renewals" className="text-sm font-extrabold text-[#2563eb]">عرض الكل ←</Link>
+          </div>
+          {due.length === 0 ? <div className="card p-5 text-center font-bold text-slate-500">لا توجد تجديدات مستحقة الآن 🎉</div> : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {due.slice(0, 4).map((r: any) => <DueCard key={r.id} r={r} />)}
+            </div>
+          )}
+          </div>
           <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3">
             <StatCard 
               label="رصيد محفظتي المتاح" 
@@ -250,17 +258,24 @@ export default function DashboardPage() {
             />
           </div>
 
-          <div className="mb-3 flex items-center justify-between pt-2">
-            <h2 className="flex items-center gap-2 text-lg font-black"><RefreshCcw size={20} className="text-[#2563eb]" /> تجديدات مستحقة ({due.length})</h2>
-            <Link href="/renewals" className="text-sm font-extrabold text-[#2563eb]">عرض الكل ←</Link>
-          </div>
-          {due.length === 0 ? <div className="card p-5 text-center font-bold text-slate-500">لا توجد تجديدات مستحقة الآن 🎉</div> : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              {due.slice(0, 4).map((r: any) => <DueCard key={r.id} r={r} />)}
-            </div>
-          )}
+
         </section>
       )}
+
+      <section className="card p-4 sm:p-5" aria-labelledby="dashboard-stock">
+        <div className="mb-3 flex items-center justify-between gap-2"><h2 id="dashboard-stock" className="flex items-center gap-2 text-base font-black"><Boxes size={19} className="text-[#2563eb]"/> المخزون المتاح</h2>{isAdminRole(me.role)&&<Link href="/accounts" className="text-sm font-extrabold text-[#2563eb]">عرض المخزون ←</Link>}</div>
+        <div className="no-scrollbar flex gap-2.5 overflow-x-auto pb-1">
+          {meta.platforms.map((p: any) => {
+            const slots = meta.availability?.[p.id]?.slots ?? 0;
+            return (
+              <div key={p.id} className="flex shrink-0 items-center gap-2.5 rounded-2xl bg-white5 px-3.5 py-2.5">
+                <PlatformLogo src={p.imageUrl} name={p.name} color={p.color} size={36} />
+                <div><div className="text-xs font-extrabold leading-none">{p.name}</div><div className={`mt-1 text-[11px] font-bold ${slots ? "text-emerald-300" : "text-red-300"}`}>{slots ? formatSeatsCount(slots, true) : "لا يوجد متاح"}</div></div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Recent rentals */}
       <section>

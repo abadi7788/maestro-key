@@ -1,7 +1,7 @@
 import { EXPIRY_REMINDER_WINDOW_MS } from "@/lib/expiry-reminder";
 import { after } from "next/server";
 import { withSmartCardLock } from "@/lib/smart-card-guard";
-import { creditNeedsApproval, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
+import { creditBlocked, creditNeedsApproval, groupCreditRows, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { accounts, rentals, payments, customers, platforms, users, auditLogs, whatsappLogs, settings, paymentMethods, walletBalances } from "@/db/schema";
 import { and, count, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
@@ -97,14 +97,21 @@ export async function GET(req: Request) {
           rentalId: payments.rentalId,
           amount: payments.amount,
           transactionRef: payments.transactionRef,
+          status: payments.status,
+          isCredit: payments.isCredit,
+          reviewedAt: payments.reviewedAt,
           createdAt: payments.createdAt,
           sellerName: users.displayName,
           sellerUsername: users.username,
+          customerId: customers.id,
           customerName: customers.name,
           customerPhone: customers.phone,
+          customerDeletedAt: customers.deletedAt,
           platformName: platforms.name,
           endDate: rentals.endDate,
+          rentalStatus: rentals.status,
           rentalDeletedAt: rentals.deletedAt,
+          refundedAt: rentals.refundedAt,
         }).from(payments)
           .innerJoin(rentals, eq(payments.rentalId, rentals.id))
           .innerJoin(customers, eq(rentals.customerId, customers.id))
@@ -121,6 +128,7 @@ export async function GET(req: Request) {
       let revenueConfirmed = 0;
       let revenuePending = 0;
       let pendingPaymentsCount = 0;
+      let pendingReceiptApprovals = 0;
       let todayWalletTotal = 0;
       let todayReceiptTotal = 0;
       let todayCreditTotal = 0;
@@ -135,6 +143,7 @@ export async function GET(req: Request) {
         if (p.status === "CONFIRMED") revenueConfirmed += amt;
         else if (p.status === "PENDING") {
           revenuePending += amt;
+          if (!p.isCredit && !archivedRentalIds.has(p.rentalId)) pendingReceiptApprovals++;
           if (!p.isCredit || creditNeedsApproval(p)) {
             if (!archivedRentalIds.has(p.rentalId)) pendingPaymentsCount++;
           }
@@ -188,6 +197,8 @@ export async function GET(req: Request) {
         if (isToday(r.createdAt)) todayRentals.push(r);
       }
 
+      const pendingDebtApprovals = creditSalesRows.filter((p) => creditNeedsApproval(p) && !creditBlocked(p)).length;
+      const outstandingDebtCustomers = groupCreditRows(creditSalesRows).length;
       const actionableInboxCount = pendingActivations + pendingPaymentsCount + needsPasswordCount + endedRentalsCount;
 
       const salesCountByUser = new Map<number, number>();
@@ -236,6 +247,9 @@ export async function GET(req: Request) {
           endedRentals: endedRentalsCount,
           endingIn3Days,
           pendingPayments: pendingPaymentsCount,
+          pendingReceiptApprovals,
+          pendingDebtApprovals,
+          outstandingDebtCustomers,
           pendingActivations,
           inboxCount: actionableInboxCount,
           actionableTotal: actionableInboxCount,
@@ -256,11 +270,13 @@ export async function GET(req: Request) {
     }
 
     if (view === "customers") {
+      const { customerPaymentSummary, customerPaymentState } = await import("@/lib/customer-profile");
       const [custs, rel, pays, logs] = await Promise.all([
         db.select().from(customers).where(isNull(customers.deletedAt)).orderBy(desc(customers.createdAt)),
         db.select({
           id: rentals.id,
           customerId: rentals.customerId,
+          platformId: rentals.platformId,
           status: rentals.status,
           rentalType: rentals.rentalType,
           startDate: rentals.startDate,
@@ -270,54 +286,76 @@ export async function GET(req: Request) {
           platformName: platforms.name,
           accountEmail: accounts.email,
           whatsappAlertSent: rentals.whatsappAlertSent,
+          whatsappAlertSentAt: rentals.whatsappAlertSentAt,
+          reminderConfirmed: sql<boolean>`(${rentals.whatsappAlertSent} AND EXISTS (SELECT 1 FROM ${whatsappLogs} WHERE ${whatsappLogs.rentalId}=${rentals.id} AND ${whatsappLogs.kind}='EXPIRY_WARNING' AND ${whatsappLogs.status}='SENT' AND ${whatsappLogs.createdAt} BETWEEN ${rentals.whatsappAlertSentAt} - interval '5 minutes' AND ${rentals.whatsappAlertSentAt} + interval '5 minutes'))`,
           activationStatus: rentals.activationStatus,
           deletedAt: rentals.deletedAt,
+          refundedAt: rentals.refundedAt,
         }).from(rentals)
+          .innerJoin(customers,eq(rentals.customerId,customers.id))
           .innerJoin(platforms, eq(rentals.platformId, platforms.id))
           .leftJoin(accounts, eq(rentals.accountId, accounts.id))
+          .where(isNull(customers.deletedAt))
           .orderBy(desc(rentals.createdAt)),
         db.select({
-          rentalId: payments.rentalId,
-          amount: payments.amount,
-          status: payments.status, isCredit: payments.isCredit,
-        }).from(payments),
-        db.select().from(whatsappLogs).orderBy(desc(whatsappLogs.createdAt)).limit(300),
+          id: payments.id, rentalId: payments.rentalId,
+          amount: payments.amount, status: payments.status, isCredit: payments.isCredit,
+          transactionRef: payments.transactionRef, reviewedAt: payments.reviewedAt,
+          createdAt: payments.createdAt, isExtension: payments.isExtension,
+          durationDays: payments.durationDays, bankName: paymentMethods.name,
+        }).from(payments)
+          .innerJoin(rentals,eq(payments.rentalId,rentals.id))
+          .innerJoin(customers,eq(rentals.customerId,customers.id))
+          .leftJoin(paymentMethods,eq(payments.paymentMethodId,paymentMethods.id))
+          .where(isNull(customers.deletedAt))
+          .orderBy(desc(payments.createdAt),desc(payments.id)),
+        // Keep log metadata only; message bodies may contain passwords, PINs or activation links.
+        db.select({id:whatsappLogs.id,customerId:whatsappLogs.customerId,
+          rentalId:whatsappLogs.rentalId,kind:whatsappLogs.kind,status:whatsappLogs.status,createdAt:whatsappLogs.createdAt})
+          .from(whatsappLogs).innerJoin(customers,eq(whatsappLogs.customerId,customers.id))
+          .where(isNull(customers.deletedAt)).orderBy(desc(whatsappLogs.createdAt)).limit(300),
       ]);
 
       const rentalsByCust = new Map<number, typeof rel>();
-      const rentalToCust = new Map<number, number>();
+      const rentalById = new Map(rel.map(r=>[r.id,r]));
+      const customerMap = new Map(custs.map(c=>[c.id,c]));
       for (const r of rel) {
-        rentalToCust.set(r.id, r.customerId);
         const list = rentalsByCust.get(r.customerId);
-        if (list) list.push(r);
-        else rentalsByCust.set(r.customerId, [r]);
+        if (list) list.push(r); else rentalsByCust.set(r.customerId, [r]);
       }
-
-      const paidByCust = new Map<number, number>();
-      for (const p of pays) {
-        if (p.status === "REJECTED" || (p.isCredit && p.status!=="CONFIRMED")) continue;
-        const cid = rentalToCust.get(p.rentalId);
-        if (cid !== undefined) {
-          paidByCust.set(cid, (paidByCust.get(cid) || 0) + (p.amount || 0));
-        }
+      const enrichedPays = pays.flatMap(p=>{
+        const r=rentalById.get(p.rentalId);
+        const c=r?customerMap.get(r.customerId):null;
+        if(!r||!c)return [];
+        return [{...p,customerId:c.id,customerName:c.name,customerPhone:c.phone,
+          customerDeletedAt:c.deletedAt, platformName:r.platformName, rentalStatus:r.status,
+          rentalDeletedAt:r.deletedAt,refundedAt:r.refundedAt}];
+      });
+      const paysByCust = new Map<number,typeof enrichedPays>();
+      for (const p of enrichedPays) {
+        const list=paysByCust.get(p.customerId);
+        if(list)list.push(p);else paysByCust.set(p.customerId,[p]);
       }
-
       const waByCust = new Map<number, typeof logs>();
       for (const l of logs) {
         if (!l.customerId) continue;
         const list = waByCust.get(l.customerId);
-        if (list) list.push(l);
-        else waByCust.set(l.customerId, [l]);
+        if (list) list.push(l); else waByCust.set(l.customerId, [l]);
       }
-
       return Response.json({
-        customers: custs.map((c) => ({
-          ...c,
-          rentals: rentalsByCust.get(c.id) || [],
-          totalPaid: paidByCust.get(c.id) || 0,
-          whatsapp: waByCust.get(c.id) || [],
-        })),
-      });
+        customers: custs.map((c) => {
+          const rows=paysByCust.get(c.id)||[];
+          const summary=customerPaymentSummary(rows);
+          return {
+            ...c,
+            rentals: (rentalsByCust.get(c.id)||[]).map(r=>({...r,reminderRecorded:Boolean(r.whatsappAlertSent),whatsappAlertSent:Boolean(r.reminderConfirmed)})),
+            totalPaid:summary.confirmed,
+            paymentSummary:summary,
+            payments:rows.map(({customerId,customerName,customerPhone,customerDeletedAt,...p})=>({...p,state:customerPaymentState({...p,customerId,customerName,customerPhone,customerDeletedAt})})),
+            whatsapp:waByCust.get(c.id)||[],
+          };
+        }),
+      },{headers:{"cache-control":"no-store, private"}});
     }
 
     if (view === "trash") {

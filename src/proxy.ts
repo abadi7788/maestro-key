@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSessionSecret } from "@/lib/session-shared";
-import { isAdminRole, isAdminOnlyPath, homeForRole } from "@/lib/roles";
+import { isAdminRole, isAdminOnlyPath, homeForRole, safeNextPath } from "@/lib/roles";
 
 type Session = { userId: number; role: string; username: string } | null;
 
@@ -64,13 +64,17 @@ export async function proxy(req: NextRequest) {
   const session = await verifySessionEdge(token);
 
   if (pathname === "/login") {
-    if (session) return NextResponse.redirect(new URL(homeForRole(session.role), req.url));
+    if (session) {
+      const next=safeNextPath(req.nextUrl.searchParams.get("next"));
+      const destination=next&&next.split(/[?#]/,1)[0]!=="/login"&&(!isAdminOnlyPath(next)||isAdminRole(session.role))?next:homeForRole(session.role);
+      return NextResponse.redirect(new URL(destination,req.url));
+    }
     return NextResponse.next();
   }
 
   if (!session) {
     const url = new URL("/login", req.url);
-    url.searchParams.set("next", pathname);
+    url.searchParams.set("next", pathname+req.nextUrl.search);
     return NextResponse.redirect(url);
   }
 

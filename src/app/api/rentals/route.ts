@@ -21,6 +21,8 @@ export async function GET(req: Request) {
     const view = sp.get("view") || (isAdminRole(user.role) ? "all" : "mine");
     const status = sp.get("status") || "";
     const paymentStatus = sp.get("paymentStatus") || "";
+    const targetPayment = sp.get("paymentId");
+    if(targetPayment!==null&&(!isAdminRole(user.role)||!/^\d+$/.test(targetPayment)||Number(targetPayment)<1||Number(targetPayment)>2147483647))return jsonError("طلب سند غير صالح أو غير مصرح",403);
     // حد الصفوف قابل للضبط (?limit=12) — لوحة التحكم تكتفي بالأخيرة بدل تنزيل300 صف
     const limitRaw = Number(sp.get("limit"));
     const rowLimit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 300) : 300;
@@ -29,6 +31,7 @@ export async function GET(req: Request) {
     if (view === "mine") conds.push(eq(rentals.createdBy, user.id));
     if ((view === "all" || view === "due") && !isAdminRole(user.role)) conds.push(eq(rentals.createdBy, user.id));
     if (status) conds.push(eq(rentals.status, status));
+    if(targetPayment!==null)conds.push(sql`exists(select 1 from ${payments} where ${payments.id}=${Number(targetPayment)} and ${payments.rentalId}=${rentals.id})`);
 
     const [, rows, plats] = await Promise.all([
       runDailyJob({ sendAlerts: false }),

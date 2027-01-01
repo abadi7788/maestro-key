@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { Check, Copy, Loader2, MessageCircle, RefreshCcw, X } from "lucide-react";
 import { api, fmtDate, daysLeft, invalidateCache, openWhatsApp } from "@/lib/client";
@@ -91,20 +91,22 @@ export function Modal({ open, onClose, title, children, wide }: { open: boolean;
   );
 }
 
-export function ReceiptButton({ paymentId, refText }: { paymentId: number; refText?: string }) {
+export function ReceiptButton({ paymentId, refText, autoOpen=false }: { paymentId: number; refText?: string; autoOpen?: boolean }) {
   const [open, setOpen] = useState(false); const [img, setImg] = useState(""); const [loading, setLoading] = useState(false); const [err, setErr] = useState(""); const [archivedMsg, setArchivedMsg] = useState("");
+  const openedAutomatically=useRef(false);
+  const show=useCallback(async()=>{
+    setOpen(true);setLoading(true);setErr("");setArchivedMsg("");setImg("");
+    try{
+      const d=await api("/api/actions",{method:"POST",body:JSON.stringify({action:"receipt",paymentId})});
+      if(d.archived)setArchivedMsg(d.message||"تمت أرشفة السند في قناة تيليجرام وحذفه من التخزين.");
+      else if(d.image)setImg(d.image);
+      else setErr("لا توجد صورة مرفقة");
+    }catch(e:any){setErr(e.message||"للمدير فقط");}finally{setLoading(false);}
+  },[paymentId]);
+  useEffect(()=>{if(autoOpen&&!openedAutomatically.current){openedAutomatically.current=true;void show();}},[autoOpen,show]);
   return (
     <>
-      <button type="button" className="text-xs font-extrabold text-sky-700 underline decoration-dotted underline-offset-4 hover:text-sky-900"
-        onClick={async () => {
-          setOpen(true); setLoading(true); setErr(""); setArchivedMsg(""); setImg("");
-          try {
-            const d = await api("/api/actions", { method: "POST", body: JSON.stringify({ action: "receipt", paymentId }) });
-            if (d.archived) setArchivedMsg(d.message || "تمت أرشفة السند في قناة تيليجرام وحذفه من التخزين.");
-            else if (d.image) setImg(d.image);
-            else setErr("لا توجد صورة مرفقة");
-          } catch (e: any) { setErr(e.message || "للمدير فقط"); } finally { setLoading(false); }
-        }}>
+      <button type="button" className="text-xs font-extrabold text-sky-700 underline decoration-dotted underline-offset-4 hover:text-sky-900" onClick={()=>void show()}>
         🧾 عرض السند {refText ? `(${refText})` : ""}
       </button>
       <Modal open={open} onClose={() => setOpen(false)} title="صورة سند الدفع" wide>

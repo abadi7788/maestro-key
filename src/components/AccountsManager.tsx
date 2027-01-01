@@ -4,6 +4,7 @@ import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { Boxes, Eye, EyeOff, KeyRound, Link2, Pencil, Plus, RotateCcw, Search, Ticket, Trash2, XOctagon } from "lucide-react";
 import { api, cachedApi, fmtDate, daysLeft, getCached, invalidateCache, setCached } from "@/lib/client";
 import { Badge, CopyBtn, Empty, Modal, PlatformLogo, Spinner, accountBadge } from "@/components/ui";
+import { accountInventory, stockGroups } from "@/lib/inventory-overview";
 
 interface ProfileItem {
   id?: number;
@@ -208,11 +209,20 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
     return hay.includes(q.toLowerCase());
   });
 
+  // Summaries describe all stock in each service; filtering only narrows the cards below.
+  const visibleIds = new Set(filtered.map(a => a.id));
+  const groups = trash ? [] : stockGroups(rows || [], meta?.platforms || []).filter(g =>
+    (!platFilter || String(g.id) === platFilter) && (!q || g.accounts.some(a => visibleIds.has(a.id)))
+  );
+  const displayGroups = trash
+    ? [{ id: -1, name: "", accounts: filtered, summary: null }]
+    : groups.map(g => ({ id:g.id, name:g.name, accounts:g.accounts.filter(a=>visibleIds.has(a.id)), summary:g }));
+
   return (
     <div>
       {msg && <div className="mb-4 rounded-2xl bg-emerald-500/10 px-4 py-3 font-bold text-emerald-300">{msg}</div>}
       <div className="card mb-4 flex flex-col gap-3 p-4 sm:flex-row sm:items-center">
-        <div className="relative flex-1"><Search size={17} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" /><input className="field pr-10" placeholder="بحث بالإيميل…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+        <div className="relative flex-1"><Search size={17} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400" /><input className="field pr-10" placeholder="بحث بالإيميل أو المنصة…" value={q} onChange={(e) => setQ(e.target.value)} /></div>
         <select className="field sm:w-52" value={platFilter} onChange={(e) => setPlatFilter(e.target.value)}>
           <option value="">كل المنصات</option>{meta?.platforms?.map((p: any) => <option key={p.id} value={p.id}>{p.name}</option>)}
         </select>
@@ -242,13 +252,39 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
         )}
       </div>
 
-      {!rows ? <Spinner /> : filtered.length === 0 ? <Empty icon={<Boxes size={44} />} title={trash ? "سلة المحذوفات فارغة" : "لا توجد حسابات"} hint={trash ? "الحسابات المحذوفة ناعماً ستظهر هنا مع سبب الحذف." : "أضف أول حساب للمخزون بالزر أعلاه."} /> : (
-        <div className="grid gap-3.5 lg:grid-cols-2">
-          {filtered.map((a) => {
+      {!rows ? <Spinner /> : displayGroups.length === 0 || (trash && filtered.length===0) ? <Empty icon={<Boxes size={44} />} title={trash ? "سلة المحذوفات فارغة" : q || platFilter ? "لا توجد نتائج مطابقة" : "لا توجد حسابات"} hint={trash ? "الحسابات المحذوفة ناعماً ستظهر هنا مع سبب الحذف." : q || platFilter ? "جرّب اختيار منصة أخرى أو تعديل البحث." : "أضف أول حساب للمخزون بالزر أعلاه."} /> : (
+        <div className="space-y-6">
+          {displayGroups.map(group => (
+            <section key={group.id} aria-label={group.name || "الحسابات المحذوفة"} className={trash ? "" : "space-y-3"}>
+              {group.summary && <div className="card p-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    <PlatformLogo src={group.summary.image} name={group.name} color={group.summary.color || undefined} size={40}/>
+                    <div><h2 className="font-black text-white">{group.name}</h2><p className="text-xs text-slate-400">{group.summary.accounts.length} حساب • {group.summary.fullAccounts} ممتلئ أو مستنفد</p></div>
+                  </div>
+                  {group.summary.warning==="manual" ? <Badge tone="blue">تسليم حسب الطلب</Badge> : group.summary.warning==="empty" ? <Badge tone="red">المخزون نافد</Badge> : group.summary.warning==="low" ? <Badge tone="amber">قرب نفاد المخزون</Badge> : <Badge tone="green">مخزون متاح</Badge>}
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-2.5"><div className="text-xs text-emerald-300">وحدات متاحة</div><div className="text-xl font-black text-emerald-200">{group.summary.unlimited ? "بلا حد" : group.summary.available}</div></div>
+                  <div className="rounded-xl bg-white/[.05] p-2.5"><div className="text-xs text-slate-400">محجوزة</div><div className="text-xl font-black text-white">{group.summary.reserved}</div></div>
+                  <div className="rounded-xl bg-white/[.05] p-2.5"><div className="text-xs text-slate-400">استخدامات سابقة</div><div className="text-xl font-black text-white">{group.summary.used}</div></div>
+                  <div className="rounded-xl bg-white/[.05] p-2.5"><div className="text-xs text-slate-400">حسابات غير جاهزة</div><div className="text-xl font-black text-amber-300">{group.summary.blockedAccounts}</div></div>
+                </div>
+                <p className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-xs font-semibold text-slate-400">
+                  <span>كاملة متاحة: {group.summary.byKind.FULL}</span><span>بروفايلات متاحة: {group.summary.byKind.PROFILE}</span>
+                  <span>روابط متاحة (محدودة): {group.summary.byKind.INVITE_LINK}</span><span>أكواد متاحة (محدودة): {group.summary.byKind.LICENSE_KEY}</span>
+                  {group.summary.unlimited>0&&<span>{group.summary.unlimited} مصدر بلا حد</span>}
+                  {group.summary.blocked>0&&<span>{group.summary.blocked} وحدة متوقفة عن البيع</span>}
+                </p>
+              </div>}
+              {!group.accounts.length && <p className="px-3 py-2 text-sm text-slate-400">لا توجد حسابات مخزون لهذه المنصة.</p>}
+              <div className="grid gap-3.5 lg:grid-cols-2">
+          {group.accounts.map((a) => {
             const expDays = a.expiryDate ? daysLeft(a.expiryDate) : null;
-            const used = a.profiles?.filter((p: any) => p.isOccupied || p.status === "SOLD").length ?? 0;
-            const totalProfiles = a.totalProfiles ?? a.profiles?.length ?? a.maxProfiles ?? 0;
-            const freeSeats = a.freeProfiles ?? Math.max(totalProfiles - used, 0);
+            const stock = accountInventory(a);
+            const used = stock.reserved;
+            const totalProfiles = stock.capacity;
+            const freeSeats = stock.available;
             const kind = kindOf(a);
             const title = kind === "INVITE_LINK" ? (a.inviteLink || "رابط دعوة") : kind === "LICENSE_KEY" ? "🎟️ كود ترخيص" : (a.email || "بدون إيميل");
             return (
@@ -260,12 +296,12 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
                     <div className="min-w-0">
                       <span className="font-extrabold text-sm text-white truncate block">{a.platformName}</span>
                       <span className="text-[11px] font-semibold text-slate-400">
-                        {kind === "CREDENTIALS" ? (a.type === "FULL" ? "حساب كامل (عميل واحد)" : `بروفايلات: ${freeSeats} متاح · ${used}/${totalProfiles} مشغول`) : "تسليم مباشر"}
+                        {kind === "CREDENTIALS" ? (a.type === "FULL" ? "حساب كامل (عميل واحد)" : `بروفايلات: ${freeSeats} متاح · ${used}/${totalProfiles} محجوز`) : stock.unlimited ? "تسليم مباشر · بلا حد" : `تسليم مباشر · ${stock.available} استخدام متاح`}
                       </span>
                     </div>
                   </div>
                   <div className="shrink-0">
-                    {trash ? <Badge tone="red">محذوف</Badge> : accountBadge(a.status)}
+                    {trash ? <Badge tone="red">محذوف</Badge> : stock.state==="blocked" ? (a.status==="NEEDS_PASSWORD_CHANGE" ? accountBadge(a.status) : <Badge tone="amber">غير جاهز</Badge>) : stock.state==="full" ? <Badge tone="blue">{kind==="CREDENTIALS" ? "ممتلئ" : "نفدت الاستخدامات"}</Badge> : stock.state==="partial" ? <Badge tone="green">متاح جزئياً</Badge> : <Badge tone="green">متاح للبيع</Badge>}
                   </div>
                 </div>
 
@@ -432,6 +468,9 @@ export default function AccountsManager({ trash = false }: { trash?: boolean }) 
               </article>
             );
           })}
+              </div>
+            </section>
+          ))}
         </div>
       )}
 

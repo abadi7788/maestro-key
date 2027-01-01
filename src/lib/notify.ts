@@ -27,6 +27,7 @@ const ADMIN_PAGES = [
   "/trash",
   "/customers",
   "/rentals",
+  "/reports",
   "/inbox",
 ];
 
@@ -88,13 +89,14 @@ export async function notifyAdmin(input: NotifyInput) {
     }
 
     // المسار الأصلي كما هو: موجَّه لشخص، أو للمديرين فقط
-    await insertAlert({ ...input, kind, href });
+    const saved = await insertAlert({ ...input, kind, href });
     const ids = input.forUserId ? [input.forUserId] : await adminUserIds();
     await sendPushToUsers(ids, {
       title: input.title,
       body: input.body,
       href,
-      tag: `${kind}-${Date.now()}`,
+      tag: `mk-alert-${saved.id}`,
+      alertId: saved.id,
     });
   } catch (err) {
     console.error("notify failed", err);
