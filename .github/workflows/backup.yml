@@ -7,16 +7,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   daily-backup:
     runs-on: ubuntu-latest
-    # جسر مطلوب: سياق secrets ممنوع داخل if مباشرة (يسبب رفض الملف كله عند التحقق)
-    # — نُمرّره عبر env مستوى المهمة ثم نشرط على env في شروط الخطوات
-    env:
-      BACKUP_GITHUB_REPO: ${{ secrets.BACKUP_GITHUB_REPO }}
-      BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,7 +25,6 @@ jobs:
         run: npm install --no-save pg@8.20.0
 
       - name: Run Supabase Backup -> Telegram -> Neon Standby Sync
-        id: backup
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           DATABASE_BACKUP_URL: ${{ secrets.DATABASE_BACKUP_URL }}
@@ -46,46 +40,7 @@ jobs:
           node scripts/daily-backup-and-sync.mjs 2>&1 | tee /tmp/backup-output.log
           status=${PIPESTATUS[0]}
           set -e
-          if test -s backups/maestro-key-backup-latest.json.gz && gzip -t backups/maestro-key-backup-latest.json.gz; then
-            echo "snapshot_ready=true" >> "$GITHUB_OUTPUT"
-          fi
           if [ "$status" -ne 0 ]; then
             echo "::error::Backup script failed (exit $status): $(tail -c 400 /tmp/backup-output.log | tr '\n' ' ')"
             exit "$status"
           fi
-
-      - name: Save backup snapshot to separate Private GitHub repository (if configured)
-        if: ${{ !cancelled() && steps.backup.outputs.snapshot_ready == 'true' && env.BACKUP_GITHUB_REPO != '' && env.BACKUP_REPO_TOKEN != '' }}
-        env:
-          BACKUP_GITHUB_REPO: ${{ secrets.BACKUP_GITHUB_REPO }}
-          BACKUP_REPO_TOKEN: ${{ secrets.BACKUP_REPO_TOKEN }}
-        run: |
-          # Fail closed: a compressed database snapshot is not encrypted.
-          if [[ ! "$BACKUP_GITHUB_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "::error::Invalid private backup repository name"
-            exit 1
-          fi
-          if ! curl --silent --show-error --fail --header "Authorization: Bearer $BACKUP_REPO_TOKEN" "https://api.github.com/repos/$BACKUP_GITHUB_REPO" | jq -e '.private == true' >/dev/null; then
-            echo "::error::Backup destination is not verified private; snapshot was not uploaded"
-            exit 1
-          fi
-          rm -rf /tmp/backup-repo
-          git clone "https://x-access-token:${BACKUP_REPO_TOKEN}@github.com/${BACKUP_GITHUB_REPO}.git" /tmp/backup-repo
-          mkdir -p /tmp/backup-repo/backups
-          cp backups/maestro-key-backup-latest.json.gz /tmp/backup-repo/backups/maestro-key-backup-latest.json.gz
-          cd /tmp/backup-repo
-          git config user.name "Maestro Key Backup Bot"
-          git config user.email "backup-bot@users.noreply.github.com"
-          git add -f backups/maestro-key-backup-latest.json.gz
-          if git diff --cached --quiet; then
-            echo "No changes to backup snapshot."
-          else
-            git commit -m "chore(backup): daily lightweight snapshot $(date -u +'%Y-%m-%d')"
-            git push origin HEAD
-          fi
-
-      - name: Report missing private GitHub backup destination
-        if: ${{ !cancelled() && steps.backup.outputs.snapshot_ready == 'true' && (env.BACKUP_GITHUB_REPO == '' || env.BACKUP_REPO_TOKEN == '') }}
-        run: |
-          echo "::error::Private backup repository is not configured. Refusing to publish customer data in the source repository."
-          exit 1

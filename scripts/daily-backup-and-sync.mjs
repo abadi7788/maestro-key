@@ -925,7 +925,7 @@ async function main() {
     await primaryPool.end();
   }
 
-  console.log("\n[3/6] ضغط النسخة وحفظها لرفعها إلى مستودع GitHub الخاص...");
+  console.log("\n[3/6] ضغط النسخة وحفظها لإرسالها إلى تيليجرام...");
   const outDir = path.resolve("backups");
   await fs.mkdir(outDir, { recursive: true, mode: 0o700 });
 
@@ -965,7 +965,7 @@ async function main() {
       console.warn(`  ⚠️ تعذر تحديث قاعدة Neon الاحتياطية اليوم: ${msg}`);
       process.exitCode = 1;
       await sendTelegramNotice(
-        `⚠️ <b>تنبيه المزامنة اليومية (Neon Standby)</b>\nتم حفظ نسخة Supabase محلياً${telegramResult.sent ? " وإرسالها لتيليجرام" : " (لم تُرسل لتيليجرام)"}، ويُحاول GitHub رفعها في خطوة مستقلة. تعذر تحديث قاعدة Neon الاحتياطية:\n<code>${msg.slice(0, 300)}</code>`
+        `⚠️ <b>تنبيه المزامنة اليومية (Neon Standby)</b>\nتم حفظ نسخة Supabase محلياً${telegramResult.sent ? " وإرسالها لتيليجرام" : " (لم تُرسل لتيليجرام)"}، وتعذر تحديث قاعدة Neon الاحتياطية:\n<code>${msg.slice(0, 300)}</code>`
       );
     }
 
