@@ -1,8 +1,9 @@
 "use client";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { Check, Copy, Loader2, RefreshCcw, X } from "lucide-react";
-import { api, fmtDate, daysLeft } from "@/lib/client";
+import { Check, Copy, Loader2, MessageCircle, RefreshCcw, X } from "lucide-react";
+import { api, fmtDate, daysLeft, invalidateCache, openWhatsApp } from "@/lib/client";
+import { expiryReminderEligible } from "@/lib/expiry-reminder";
 
 
 export function PlatformLogo({ src, name, color, size = 48, className = "" }: { src?: string | null; name: string; color?: string; size?: number; className?: string }) {
@@ -130,6 +131,58 @@ export function StatCard({ label, value, sub, icon, tone = "text-slate-700 bg-sl
   );
 }
 
+export function RenewalReminderButton({ r, onConfirmed }: { r: any; onConfirmed?: () => void }) {
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState("");
+  const [confirmed,setConfirmed]=useState(false);
+  const [pending,setPending]=useState<{logId:number;endDate:string}|null>(null);
+  const key="mk_reminder_"+r.id+"_"+String(r.endDate);
+  useEffect(()=>{
+    setConfirmed(false);setError("");setPending(null);
+    try {
+      const raw=sessionStorage.getItem(key);
+      if(raw){const v=JSON.parse(raw);if(Number.isSafeInteger(v.logId)&&v.endDate===new Date(r.endDate).toISOString())setPending(v);}
+    }catch{}
+  },[key,r.endDate]);
+  const sent=confirmed||Boolean(r.whatsappAlertSent);
+  if(!expiryReminderEligible(r)&&!pending)return null;
+  async function prepare(){
+    setBusy(true);setError("");
+    try{
+      const d=await api("/api/actions",{method:"POST",body:JSON.stringify({action:"sendWhatsapp",rentalId:r.id})});
+      if(!d.phone||!d.message||!Number.isSafeInteger(d.logId)||!d.endDate)throw new Error("تعذر تجهيز التذكير");
+      const p={logId:d.logId,endDate:d.endDate};
+      setPending(p);try{sessionStorage.setItem(key,JSON.stringify(p));}catch{}
+      openWhatsApp(d.phone,d.message);
+    }catch(e:any){setError(e.message||"تعذر تجهيز الرسالة");}
+    finally{setBusy(false);}
+  }
+  function clearPending(){setPending(null);try{sessionStorage.removeItem(key);}catch{}}
+  async function confirm(){
+    if(!pending)return;
+    setBusy(true);setError("");
+    try{
+      await api("/api/actions",{method:"POST",body:JSON.stringify({action:"confirmWhatsapp",rentalId:r.id,...pending})});
+      clearPending();setConfirmed(true);invalidateCache("/api/rentals");invalidateCache("/api/admin-data");onConfirmed?.();
+    }catch(e:any){setError(e.message||"تعذر تأكيد الإرسال");}
+    finally{setBusy(false);}
+  }
+  return <div className="mt-2 space-y-2">
+    <div className="flex flex-wrap items-center gap-2">
+      {sent?<Badge tone="blue">تم إرسال التذكير ✓</Badge>:r.reminderRecorded?<Badge tone="amber">تنبيه سابق غير مؤكد</Badge>:<Badge tone="amber">لم يُرسل بعد</Badge>}
+      {!pending&&<button type="button" disabled={busy} onClick={()=>void prepare()} className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#1fa855] px-3 py-2.5 text-sm font-extrabold text-white disabled:opacity-60"><MessageCircle size={16}/>{busy?"جاري التجهيز...":sent?"إعادة إرسال التذكير":"إرسال تذكير واتساب"}</button>}
+    </div>
+    {pending&&<div className="rounded-xl bg-emerald-500/10 p-2.5 text-sm">
+      <p className="mb-2 text-xs font-semibold">بعد الضغط على إرسال داخل واتساب، أكد الإرسال هنا.</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" onClick={()=>void confirm()} disabled={busy} className="btn-primary py-2 text-sm"><Check size={15}/> تم الإرسال</button>
+        <button type="button" onClick={clearPending} disabled={busy} className="btn-ghost py-2 text-sm">إلغاء</button>
+      </div>
+    </div>}
+    {error&&<p role="alert" className="text-xs font-bold text-red-400">{error}</p>}
+  </div>;
+}
+
 export function DueCard({ r }: { r: any }) {
   const left = daysLeft(r.endDate);
   return (
@@ -141,7 +194,8 @@ export function DueCard({ r }: { r: any }) {
         </div>
         {r.status === "ENDED" ? <Badge tone="red">انتهى {fmtDate(r.endDate)}</Badge> : left <= 0 ? <Badge tone="red">ينتهي اليوم</Badge> : <Badge tone="amber">بقي {left} يوم</Badge>}
       </div>
-      <div className="mt-2 flex items-center gap-2">{rentalBadge(r.status)}{r.whatsappAlertSent && <Badge tone="blue">أُرسل تنبيه واتساب ✓</Badge>}</div>
+      <div className="mt-2 flex items-center gap-2">{rentalBadge(r.status)}{r.status==="ENDED"&&r.whatsappAlertSent && <Badge tone="blue">أُرسل تنبيه واتساب ✓</Badge>}</div>
+      <RenewalReminderButton r={r}/>
       <Link href={`/sale?phone=${encodeURIComponent(r.customerPhone)}&platformId=${r.platformId}`} className="btn-primary mt-3.5 w-full py-2.5 text-sm"><RefreshCcw size={16} /> تسجيل تجديد — اربط السند وفعّل</Link>
     </div>
   );

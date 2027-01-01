@@ -10,6 +10,7 @@ import { ensureSeeded } from "@/lib/seed";
 import { decryptText, encryptText } from "@/lib/crypto";
 import { formatDate, renderTemplate, cleanPhone, phoneVariants } from "@/lib/constants";
 import { getSetting, refreshAccountStatus, runDailyJob } from "@/lib/engine";
+import { EXPIRY_REMINDER_TEMPLATE, expiryReminderEligible, expiryReminderMessage } from "@/lib/expiry-reminder";
 import { normalizeDeliveryMode, lifetimeEndDate } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
 import { hasPermission } from "@/lib/permissions";
@@ -28,7 +29,7 @@ async function postImpl(req: Request) {
     const user = await requireUser();
     const b = await req.json().catch(() => ({}));
     const action = String(b.action || "");
-    if (action && !["revealPassword", "receipt", "runDailyJob"].includes(action)) {
+    if (action && !["revealPassword", "receipt", "runDailyJob", "sendWhatsapp"].includes(action)) {
       triggerAutoTelegramBackupIfDue(`نسخة احتياطية تلقائية كل 12 ساعة (بعد ${action})`);
     }
     const canManageInventory = isAdminRole(user.role) || hasPermission(user, "INVENTORY_MANAGE");
@@ -44,7 +45,7 @@ async function postImpl(req: Request) {
     }
 
     // Archived rentals are read-only until restored. Financial reports may still read them.
-    if (["editRental", "rollbackRental", "freeProfile", "activateRental", "cancelAndRefundToWallet", "sendWhatsapp", "compensateReplacement"].includes(action)) {
+    if (["editRental", "rollbackRental", "freeProfile", "activateRental", "cancelAndRefundToWallet", "sendWhatsapp", "confirmWhatsapp", "compensateReplacement"].includes(action)) {
       const [target] = await db.select({ deletedAt: rentals.deletedAt }).from(rentals).where(eq(rentals.id, Number(b.rentalId))).limit(1);
       if (target?.deletedAt) return jsonError("الاشتراك في سلة المحذوفات؛ استعده أولاً.", 409);
     }
@@ -113,12 +114,8 @@ async function postImpl(req: Request) {
         }
       }
 
-      // 2. تحديث حالة تنبيهات الاقتراب من الانتهاء كمراجعة
-      await db.update(rentals).set({ whatsappAlertSent: true, whatsappAlertSentAt: now }).where(
-        and(eq(rentals.status, "ACTIVE"), eq(rentals.whatsappAlertSent, false), isNull(rentals.deletedAt))
-      );
-
-      // 3. حفظ تاريخ المراجعة في الإعدادات
+      // قراءة التنبيهات لا تعني إرسال رسالة للعميل.
+      // حفظ تاريخ المراجعة في الإعدادات
       const [existingSetting] = await db.select().from(settings).where(eq(settings.key, "inbox_last_read_at")).limit(1);
       if (existingSetting) {
         await db.update(settings).set({ value: now.toISOString() }).where(eq(settings.key, "inbox_last_read_at"));
@@ -914,20 +911,42 @@ async function postImpl(req: Request) {
       return Response.json({ ok: true, ...result,receiptsArchived });
     }
 
-    // ---------- Send expiry warning now for a rental (creates log + returns wa message) ----------
+    // ---------- Prepare a manual expiry reminder (never mark as sent here) ----------
     if (action === "sendWhatsapp") {
-      const [rental] = await db.select().from(rentals).where(eq(rentals.id, Number(b.rentalId))).limit(1);
+      const rentalId = Number(b.rentalId);
+      if (!Number.isSafeInteger(rentalId) || rentalId <= 0) return jsonError("رقم الاشتراك غير صالح");
+      const [rental] = await db.select().from(rentals).where(eq(rentals.id, rentalId)).limit(1);
       if (!rental) return jsonError("اشتراك غير موجود", 404);
+      if (!isAdminRole(user.role) && rental.createdBy !== user.id) return jsonError("غير مصرح", 403);
+      if (!expiryReminderEligible(rental)) return jsonError("التذكير متاح للاشتراك النشط قبل انتهائه بثلاثة أيام", 409);
       const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
       const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
-      const tpl = await getSetting("whatsapp_expiry_template", "");
-      const days = String(Math.max(0, Math.ceil((new Date(rental.endDate).getTime() - Date.now()) / 86400000)));
-      const message = renderTemplate(tpl, { name: cust?.name ?? "", platform: plat?.name ?? "", end_date: formatDate(rental.endDate), days });
-      const hasMeta = !!(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_ID);
-      await db.insert(whatsappLogs).values({ rentalId: rental.id, customerId: cust?.id ?? null, phone: cust?.phone ?? "", message, kind: "EXPIRY_WARNING", status: hasMeta ? "QUEUED" : "SIMULATED" });
-      await db.update(rentals).set({ whatsappAlertSent: true, whatsappAlertSentAt: now }).where(eq(rentals.id, rental.id));
-      await audit(user, "WHATSAPP_SENT", "rentals", rental.id, `تنبيه انتهاء للعميل ${cust?.name}`);
-      return Response.json({ ok: true, message, phone: cust?.phone });
+      if (!cust?.phone || cust.deletedAt) return jsonError("بيانات العميل غير متاحة", 409);
+      const tpl = await getSetting("whatsapp_expiry_template", EXPIRY_REMINDER_TEMPLATE);
+      const message = expiryReminderMessage(tpl, cust.name, plat?.name ?? "", rental.endDate);
+      const [log] = await db.insert(whatsappLogs).values({ rentalId: rental.id, customerId: cust.id, phone: cust.phone, message, kind: "EXPIRY_WARNING", status: "PREPARED" }).returning({id:whatsappLogs.id});
+      return Response.json({ ok: true, message, phone: cust.phone, logId: log.id, endDate: new Date(rental.endDate).toISOString() });
+    }
+
+    // ---------- Employee confirms they actually pressed Send in WhatsApp ----------
+    if (action === "confirmWhatsapp") {
+      const rentalId = Number(b.rentalId), logId = Number(b.logId);
+      if (!Number.isSafeInteger(rentalId) || rentalId <= 0 || !Number.isSafeInteger(logId) || logId <= 0) return jsonError("بيانات التذكير غير صالحة");
+      return await db.transaction(async tx => {
+        const [rental] = await tx.select().from(rentals).where(eq(rentals.id,rentalId)).for("update");
+        if (!rental || rental.deletedAt) return jsonError("اشتراك غير موجود",404);
+        if (!isAdminRole(user.role) && rental.createdBy!==user.id) return jsonError("غير مصرح",403);
+        if (rental.isLifetime || !["ACTIVE","ENDED"].includes(rental.status) || new Date(rental.endDate).toISOString()!==String(b.endDate)) return jsonError("تغير الاشتراك؛ حدّث الصفحة",409);
+        const [log] = await tx.select().from(whatsappLogs).where(and(eq(whatsappLogs.id,logId),eq(whatsappLogs.rentalId,rentalId),eq(whatsappLogs.kind,"EXPIRY_WARNING"))).for("update");
+        if (!log || log.customerId!==rental.customerId || !["PREPARED","SENT"].includes(log.status)) return jsonError("التذكير غير موجود",409);
+        if (log.status==="SENT") return Response.json({ok:true, alreadyConfirmed:true});
+        if (!expiryReminderEligible({...rental,status:"ACTIVE"},new Date(log.createdAt).getTime())) return jsonError("تغير موعد الاشتراك؛ جهّز تذكيراً جديداً",409);
+        const sentAt=new Date();
+        await tx.update(whatsappLogs).set({status:"SENT",createdAt:sentAt}).where(eq(whatsappLogs.id,log.id));
+        await tx.update(rentals).set({whatsappAlertSent:true,whatsappAlertSentAt:sentAt}).where(eq(rentals.id,rentalId));
+        await tx.insert(auditLogs).values({userId:user.id,username:user.username,action:"WHATSAPP_SENT",entityType:"rentals",entityId:rentalId,details:"أكد الموظف إرسال تذكير انتهاء الاشتراك عبر واتساب"}).returning({id:auditLogs.id});
+        return Response.json({ok:true});
+      });
     }
 
     // ---------- Compensate & Replace Profile / Account (One-click) ----------

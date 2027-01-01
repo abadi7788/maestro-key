@@ -1,3 +1,4 @@
+import { EXPIRY_REMINDER_WINDOW_MS } from "@/lib/expiry-reminder";
 import { after } from "next/server";
 import { withSmartCardLock } from "@/lib/smart-card-guard";
 import { creditNeedsApproval, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
@@ -169,7 +170,7 @@ export async function GET(req: Request) {
       let activeRentals = 0;
       let completedDigitalSales = 0;
       let endedRentalsCount = 0;
-      let endingIn2Days = 0;
+      let endingIn3Days = 0;
       let pendingActivations = 0;
       const todayRentals: typeof allRentals = [];
       const rentalOwnerMap = new Map<number, number>();
@@ -179,7 +180,7 @@ export async function GET(req: Request) {
         if (!r.deletedAt && r.status === "ACTIVE" && !r.isLifetime) {
           activeRentals++;
           const diff = new Date(r.endDate).getTime() - now;
-          if (diff >= 0 && diff <= 2 * 86400000) endingIn2Days++;
+          if (diff >= 0 && diff <= EXPIRY_REMINDER_WINDOW_MS) endingIn3Days++;
         }
         if (r.status === "COMPLETED" || r.isLifetime) completedDigitalSales++;
         if (!r.deletedAt && r.status === "ENDED") endedRentalsCount++;
@@ -233,7 +234,7 @@ export async function GET(req: Request) {
           activeRentals,
           completedDigitalSales,
           endedRentals: endedRentalsCount,
-          endingIn2Days,
+          endingIn3Days,
           pendingPayments: pendingPaymentsCount,
           pendingActivations,
           inboxCount: actionableInboxCount,

@@ -615,10 +615,10 @@ export default function SettingsPage() {
         <div className="space-y-4">
           <div className="card border-emerald-200 bg-emerald-500/10/60 p-4 text-sm font-semibold leading-relaxed text-emerald-900">
             المتغيرات المتاحة داخل القوالب: <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{name}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{platform}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{email}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{password}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{profile}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{end_date}}"}</code> <code className="rounded bg-[#101828] px-1.5 py-0.5 font-mono text-xs">{"{{days}}"}</code>
-            <br />الإرسال التلقائي قبل الانتهاء بيومين يعمل عبر Meta Cloud API عند ضبط <span dir="ltr" className="font-mono text-xs">WHATSAPP_TOKEN</span> و<span dir="ltr" className="font-mono text-xs">WHATSAPP_PHONE_ID</span> في متغيرات الخادم؛ بدونه تُجهَّز الرسالة وتُسجَّل ويظهر زر إرسال واتساب فوري. المهمة اليومية متاحة أيضاً على <span dir="ltr" className="font-mono text-xs">/api/cron/daily</span> للجدولة الساعة 09:00 بتوقيت عدن.
+            <br />الإرسال التلقائي قبل الانتهاء بثلاثة أيام يعمل عبر Meta Cloud API عند ضبط <span dir="ltr" className="font-mono text-xs">WHATSAPP_TOKEN</span> و<span dir="ltr" className="font-mono text-xs">WHATSAPP_PHONE_ID</span> في متغيرات الخادم؛ بدونه يظهر زر واتساب لتجهيز الرسالة، ثم يؤكد الموظف إرسالها. المهمة اليومية متاحة أيضاً على <span dir="ltr" className="font-mono text-xs">/api/cron/daily</span> للجدولة الساعة 09:00 بتوقيت عدن.
           </div>
           {[
-            { k: "whatsapp_expiry_template", t: "🔔 قالب التذكير قبل الانتهاء (قبل يومين — تلقائي بدون مراجعة)" },
+            { k: "whatsapp_expiry_template", t: "🔔 قالب التذكير قبل الانتهاء (قبل ثلاثة أيام)" },
             { k: "whatsapp_expired_template", t: "⌛ قالب إشعار انتهاء الاشتراك" },
             { k: "whatsapp_sale_template", t: "🎉 قالب تسليم بيانات اشتراك جديد" },
             { k: "whatsapp_renewal_template", t: "✅ قالب تأكيد التجديد" },

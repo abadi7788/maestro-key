@@ -1,7 +1,7 @@
 import { db } from "@/db";
 import { accounts, profiles, rentals, customers, platforms, settings, whatsappLogs } from "@/db/schema";
 import { and, eq, lt, inArray, isNotNull, isNull, or } from "drizzle-orm";
-import { renderTemplate, formatDate, addDays } from "./constants";
+import { EXPIRY_REMINDER_DAYS, EXPIRY_REMINDER_TEMPLATE, expiryReminderEligible, expiryReminderMessage } from "./expiry-reminder";
 
 export async function getSetting(key: string, fallback = "") {
   const [row] = await db.select().from(settings).where(eq(settings.key, key)).limit(1);
@@ -41,7 +41,7 @@ export async function refreshAccountStatus(accountId: number, query: Pick<typeof
 
 let lastDailySilentRunAt = 0;
 
-/** Daily job: mark ended rentals, queue expiry warnings (2 days before). Runs on demand / throttled on page load. */
+/** Daily job: mark ended rentals, queue expiry warnings (3 days before). Runs on demand / throttled on page load. */
 export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean } = {}) {
   const now = new Date();
   const sendAlerts = opts.sendAlerts !== false;
@@ -73,22 +73,18 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
     console.error("[daily-job] ended-mark section failed:", e instanceof Error ? e.message : e);
   }
 
-  // B) Expiry warnings: within next 2 days, not sent
+  // B) Expiry warnings: within the shared 3-day window, not sent
   let alertsSent = 0;
   if (sendAlerts) {
     try {
-      const windowEnd = addDays(now, 2);
       const [soon, tpl] = await Promise.all([
         db.select().from(rentals).where(
           and(eq(rentals.status, "ACTIVE"), eq(rentals.isLifetime, false), eq(rentals.whatsappAlertSent, false), isNull(rentals.deletedAt))
         ),
-        getSetting("whatsapp_expiry_template", "مرحباً {{name}}، اشتراكك في {{platform}} ينتهي {{end_date}}."),
+        getSetting("whatsapp_expiry_template", EXPIRY_REMINDER_TEMPLATE),
       ]);
 
-      const dueSoon = soon.filter((r) => {
-        const endMs = new Date(r.endDate).getTime();
-        return endMs <= windowEnd.getTime() && endMs >= now.getTime();
-      });
+      const dueSoon = soon.filter((r) => expiryReminderEligible(r, nowMs));
 
       if (dueSoon.length > 0) {
         const custIds = Array.from(new Set(dueSoon.map((r) => r.customerId)));
@@ -104,10 +100,9 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
           const cust = custMap.get(r.customerId);
           const plat = platMap.get(r.platformId);
           if (!cust) continue;
-          const days = String(Math.max(0, Math.ceil((new Date(r.endDate).getTime() - now.getTime()) / 86400000)));
-          const message = renderTemplate(tpl, { name: cust.name, platform: plat?.name ?? "", end_date: formatDate(r.endDate), days });
+          const message = expiryReminderMessage(tpl, cust.name, plat?.name ?? "", r.endDate, nowMs);
 
-          let status = "SIMULATED";
+          let status = "PREPARED";
           const token = process.env.WHATSAPP_TOKEN;
           const phoneId = process.env.WHATSAPP_PHONE_ID;
           if (token && phoneId) {
@@ -124,8 +119,13 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
               status = "FAILED";
             }
           }
+          if (status === "PREPARED") {
+            // No WhatsApp API: the employee sends explicitly from the inbox.
+            alertsSent++;
+            continue;
+          }
           await db.insert(whatsappLogs).values({ rentalId: r.id, customerId: cust.id, phone: cust.phone, message, kind: "EXPIRY_WARNING", status });
-          if (status !== "FAILED") {
+          if (status === "SENT") {
             await db.update(rentals).set({ whatsappAlertSent: true, whatsappAlertSentAt: now }).where(eq(rentals.id, r.id));
             alertsSent++;
           }
@@ -154,7 +154,7 @@ export async function runDailyJob(opts: { sendAlerts?: boolean; force?: boolean 
       const { notifyAdmin } = await import("./notify");
       const parts: string[] = [];
       if (endedCount > 0) parts.push(`انتهى ${endedCount} اشتراك وتحتاج مراجعة/تغيير كلمة المرور`);
-      if (alertsSent > 0) parts.push(`تم تجهيز ${alertsSent} تذكير انتهاء قبل يومين`);
+      if (alertsSent > 0) parts.push(`تم تجهيز ${alertsSent} تذكير انتهاء قبل ${EXPIRY_REMINDER_DAYS} أيام`);
       await notifyAdmin({
         title: endedCount > 0 ? "⏳ اشتراكات منتهية وتنبيهات جديدة" : "🔔 تنبيهات انتهاء قريبة",
         body: parts.join(" • "),

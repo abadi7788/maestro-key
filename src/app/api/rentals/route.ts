@@ -3,12 +3,13 @@ import { creditNeedsApproval, isFirstInstallment } from "@/lib/credit-contract";
 import { hasPermission } from "@/lib/permissions";
 import { getOtpFlags } from "@/lib/smart-card-otp";
 import { db } from "@/db";
-import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles, settings } from "@/db/schema";
+import { rentals, customers, platforms, payments, paymentMethods, users, accounts, profiles, settings, whatsappLogs } from "@/db/schema";
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
 import { runDailyJob } from "@/lib/engine";
+import { expiryReminderEligible } from "@/lib/expiry-reminder";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +27,7 @@ export async function GET(req: Request) {
 
     const conds = [isNull(rentals.deletedAt)];
     if (view === "mine") conds.push(eq(rentals.createdBy, user.id));
-    if (view === "all" && !isAdminRole(user.role)) conds.push(eq(rentals.createdBy, user.id));
+    if ((view === "all" || view === "due") && !isAdminRole(user.role)) conds.push(eq(rentals.createdBy, user.id));
     if (status) conds.push(eq(rentals.status, status));
 
     const [, rows, plats] = await Promise.all([
@@ -41,6 +42,7 @@ export async function GET(req: Request) {
         activatedLink: rentals.activatedLink,
         activatedNote: rentals.activatedNote,
         status: rentals.status, whatsappAlertSent: rentals.whatsappAlertSent, whatsappAlertSentAt: rentals.whatsappAlertSentAt,
+        reminderConfirmed: sql<boolean>`(${rentals.whatsappAlertSent} AND EXISTS (SELECT 1 FROM ${whatsappLogs} WHERE ${whatsappLogs.rentalId}=${rentals.id} AND ${whatsappLogs.kind}='EXPIRY_WARNING' AND ${whatsappLogs.status}='SENT' AND ${whatsappLogs.createdAt} BETWEEN ${rentals.whatsappAlertSentAt} - interval '5 minutes' AND ${rentals.whatsappAlertSentAt} + interval '5 minutes'))`,
         customerEmail: rentals.customerEmail, customerExtra: rentals.customerExtra,
         activationStatus: rentals.activationStatus, activatedAt: rentals.activatedAt,
         createdAt: rentals.createdAt,
@@ -111,6 +113,8 @@ export async function GET(req: Request) {
     const otpFlags=hasPermission(user,"INVENTORY_MANAGE")?await getOtpFlags([...new Set(rows.map(r=>r.accountId).filter((id):id is number=>id!=null))]):new Map();
     const enriched = rows.map((r) => ({
       ...r,
+      reminderRecorded: Boolean(r.whatsappAlertSent),
+      whatsappAlertSent: Boolean(r.reminderConfirmed),
       accountEmail: admin ? r.accountEmail : null,
       hasOtpLink: r.accountId?Boolean(otpFlags.get(r.accountId)?.hasOtpLink):false,
       profileNo: r.profileId ? profMap.get(r.profileId) ?? null : null,
@@ -118,9 +122,8 @@ export async function GET(req: Request) {
     })).filter((r) => !paymentStatus || r.payments.some((p) => p.status === paymentStatus));
 
     if (view === "due") {
-      const threeDays = Date.now() + 3 * 86400000;
-      const due = enriched.filter((r) => !r.isLifetime && r.status !== "COMPLETED" && (
-        (r.status === "ACTIVE" && new Date(r.endDate).getTime() <= threeDays) || r.status === "ENDED"));
+      const now = Date.now();
+      const due = enriched.filter((r) => !r.isLifetime && (expiryReminderEligible(r, now) || r.status === "ENDED"));
       return Response.json({ rentals: due, platforms: plats });
     }
     return Response.json({ rentals: enriched, platforms: plats });

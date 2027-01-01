@@ -5,7 +5,9 @@ import { useCallback, useEffect, useState } from "react";
 import { useAutoRefresh } from "@/lib/useAutoRefresh";
 import { AlarmClock, BellRing, Check, CheckCheck, ChevronDown, KeyRound, MessageCircle, Play, ReceiptText, ScanLine, UserMinus, X } from "lucide-react";
 import { api, cachedApi, fmtDate, getCached, invalidateCache, setCached, openWhatsApp, openSubscriptionWhatsApp, daysLeft } from "@/lib/client";
-import { Badge, Empty, Modal, ReceiptButton, Spinner } from "@/components/ui";
+import { Badge, Empty, Modal, ReceiptButton, RenewalReminderButton, Spinner } from "@/components/ui";
+
+import { expiryReminderEligible } from "@/lib/expiry-reminder";
 
 const RENTALS_URL = "/api/rentals?view=all";
 const ACCOUNTS_URL = "/api/accounts";
@@ -98,7 +100,7 @@ export default function InboxPage() {
   }
   async function runJob() {
     const d = await act({ action: "runDailyJob" }, "");
-    if (d) setMsg(`✓ المهمة اليومية: انتهى ${d.endedCount} اشتراك، وجهّز ${d.alertsSent} تنبيه انتهاء قبل يومين (يُرسل تلقائياً عبر Meta إن كان مضبوطاً، وإلا سُجّل ويظهر زر واتساب بجانب العميل).`);
+    if (d) setMsg(`✓ المهمة اليومية: انتهى ${d.endedCount} اشتراك، وجهّز ${d.alertsSent} تنبيه انتهاء قبل ثلاثة أيام (يُرسل تلقائياً عبر Meta إن كان مضبوطاً، وإلا يظهر زر واتساب ثم تأكيد الإرسال).`);
   }
 
   async function handleMarkAllRead() {
@@ -181,7 +183,7 @@ export default function InboxPage() {
   const endedOther = rentals.filter((r) => r.status === "ENDED" && r.accountType !== "PROFILE" && r.accountType !== "FULL");
   const needsPw = accounts.filter((a) => a.status === "NEEDS_PASSWORD_CHANGE");
   const pendingPays = rentals.flatMap((r) => r.payments.filter((p: any) => p.status === "PENDING" && !p.isCredit).map((p: any) => ({ ...p, rental: r })));
-  const endingSoon = rentals.filter((r) => !r.isLifetime && r.status === "ACTIVE" && daysLeft(r.endDate) <= 2 && daysLeft(r.endDate) >= 0);
+  const endingSoon = rentals.filter((r) => expiryReminderEligible(r));
   // إجمالي الإجراءات المعلقة التي تتطلب تدخل يدوي فقط (لا تشمل الاشتراكات الاسترشادية)
   const total = pendingActivation.length + endedProfile.length + endedFull.length + endedOther.length + pendingPays.length + needsPw.filter((a) => !endedFull.some((r) => r.accountId === a.id)).length;
 
@@ -373,7 +375,7 @@ export default function InboxPage() {
 
       {/* Ending soon - whatsapp */}
       <section>
-        <h2 className="mb-3 flex items-center gap-2 font-black"><AlarmClock className="text-amber-600" size={20} /> ينتهون خلال يومين — تنبيه العميل ({endingSoon.length})</h2>
+        <h2 className="mb-3 flex items-center gap-2 font-black"><AlarmClock className="text-amber-600" size={20} /> ينتهون خلال ٣ أيام — تنبيه العميل ({endingSoon.length})</h2>
         {endingSoon.length === 0 ? <p className="card p-4 font-bold text-slate-500">لا يوجد.</p> : (
           <div className="space-y-2.5">{endingSoon.map((r) => (
             <div key={r.id} className="card flex flex-wrap items-center gap-3 p-4">
@@ -381,8 +383,7 @@ export default function InboxPage() {
                 <div className="font-extrabold">{r.customerName} — {r.platformName}</div>
                 <div className="text-[13px] font-semibold text-slate-500">ينتهي {fmtDate(r.endDate)} (بقي {daysLeft(r.endDate)} يوم) • <span dir="ltr">{r.customerPhone}</span></div>
               </div>
-              {r.whatsappAlertSent ? <Badge tone="blue">أُرسل التنبيه التلقائي ✓ {fmtDate(r.whatsappAlertSentAt)}</Badge> : <Badge tone="amber">لم يُرسل بعد</Badge>}
-              <button disabled={busy} onClick={async () => { const d = await act({ action: "sendWhatsapp", rentalId: r.id }, `تم تجهيز/إرسال تنبيه ${r.customerName}`); if (d?.message && d?.phone) openWhatsApp(d.phone, d.message); }} className="inline-flex items-center gap-1.5 rounded-xl bg-[#1fa855] px-3.5 py-2.5 text-sm font-extrabold text-white hover:bg-[#178a45]"><MessageCircle size={16} /> إرسال واتساب الآن</button>
+              <RenewalReminderButton r={r} onConfirmed={()=>void load(true)}/>
             </div>
           ))}</div>
         )}

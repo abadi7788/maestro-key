@@ -58,7 +58,7 @@ export default function DashboardPage() {
     setBusy(true);
     try {
       const d = await api("/api/actions", { method: "POST", body: JSON.stringify({ action: "runDailyJob" }) });
-      setJobMsg(`تم: انتهى ${d.endedCount} اشتراك، وأُرسل/جُهّز ${d.alertsSent} تنبيه واتساب قبل الانتهاء بيومين.`);
+      setJobMsg(`تم: انتهى ${d.endedCount} اشتراك، وأُرسل/جُهّز ${d.alertsSent} تنبيه واتساب قبل الانتهاء بثلاثة أيام.`);
       if (me) void load(me, true);
     }
     catch (e: any) { setJobMsg(e.message); } finally { setBusy(false); }
@@ -112,7 +112,7 @@ export default function DashboardPage() {
             </Link>
           )}
           <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-            <StatCard label="اشتراكات نشطة" value={s.activeRentals} sub={`${s.endingIn2Days} تنتهي خلال يومين`} icon={<CheckCircle2 size={20} />} tone="bg-emerald-100 text-emerald-300" />
+            <StatCard label="اشتراكات نشطة" value={s.activeRentals} sub={`${s.endingIn3Days ?? 0} تنتهي خلال ٣ أيام`} icon={<CheckCircle2 size={20} />} tone="bg-emerald-100 text-emerald-300" />
             <StatCard label="حسابات في المخزون" value={s.accountsTotal} sub={`${s.accountsAvailable} متاح • ${s.accountsRented} مؤجَّر بالكامل`} icon={<Boxes size={20} />} tone="bg-sky-100 text-[#174ea6]" />
             <StatCard label="إيرادات مؤكدة" value={money(s.revenueConfirmed)} sub={`${money(s.revenuePending)} بانتظار التأكيد`} icon={<Wallet size={20} />} tone="bg-[#eaf3ff] text-[#2563eb]" />
             <StatCard label="العملاء" value={s.customers} sub={`مبيعات اليوم: ${s.todaySales}`} icon={<Users size={20} />} tone="bg-violet-100 text-violet-700" />
