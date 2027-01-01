@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { hasUnarchivedConfirmedReceipt } from "../src/lib/receipt-archive-attempt.ts";
 
 // Test the actual deletion branches with isolated in-memory fixtures.
 // No production database, credentials or storage calls are used.
@@ -78,7 +79,7 @@ function setup(initial = fixture(), { failAudit = false, failRevoke = false, rol
   };
   const db=dbFor(()=>records,(v)=>{records=v;});
   const common = {
-    db,eq,and,inArray,...tables,RECEIPT_EVIDENCE_PREFIX:"receipt_evidence_",
+    db,eq,and,inArray,...tables,RECEIPT_EVIDENCE_PREFIX:"receipt_evidence_",hasUnarchivedConfirmedReceipt,
     user:{id:1,username:"fixture",role},admin:{id:1,username:"fixture"},
     now:new Date(),isAdminRole:(r)=>r==="ADMIN",jsonError:(error,status)=>({error,status}),
     revokeCard:async(id)=>{if(failRevoke)throw {status:503,error:"revocation failure"};revoked.push(id)},
@@ -201,4 +202,21 @@ test("revocation failure blocks archive without changing real or synthetic recor
  assert.equal((await s.archiveCustomer(1)).status,503);
  assert.deepEqual(s.records(),fixture());
  assert.deepEqual(s.deletedObjects,[]);
+});
+
+
+test("a confirmed unarchived image cannot be deleted even through permanent subscription deletion",async()=>{
+  const initial=fixture();
+  initial.rentals[0].deletedAt=new Date();
+  initial.payments[0].status="CONFIRMED";
+  const s=setup(initial);
+  assert.equal((await s.rental(10)).status,409);
+  assert.deepEqual(s.records(),initial);
+  assert.deepEqual(s.deletedObjects,[]);
+  const acknowledged=structuredClone(initial);
+  acknowledged.payments[0].receiptImageData="tg://archived";
+  const archived=setup(acknowledged);
+  assert.equal((await archived.rental(10)).ok,true);
+  assert.deepEqual(archived.deletedObjects,[]);
+  assert.deepEqual(archived.records().walletBalances,initial.walletBalances);
 });

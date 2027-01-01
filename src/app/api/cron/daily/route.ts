@@ -1,5 +1,4 @@
 import { retryConfirmedReceiptArchives } from "@/lib/telegram";
-import { withSmartCardLock } from "@/lib/smart-card-guard";
 import { ensureSeeded } from "@/lib/seed";
 import { runDailyJob } from "@/lib/engine";
 
@@ -11,7 +10,7 @@ export async function POST(req: Request) {
   if (secret && req.headers.get("x-cron-secret") !== secret) return Response.json({ error: "forbidden" }, { status: 403 });
   await ensureSeeded();
   const result = await runDailyJob({ sendAlerts: true });
-  const receiptsArchived=secret ? await withSmartCardLock(()=>retryConfirmedReceiptArchives()).catch(()=>0) : 0;
+  const receiptsArchived=secret ? await retryConfirmedReceiptArchives().catch(()=>0) : 0;
   return Response.json({ ok: true, ...result,receiptsArchived });
 }
 export async function GET(req: Request) { return POST(req); }

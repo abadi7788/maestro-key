@@ -8,7 +8,7 @@ import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { requireUser, jsonError } from "@/lib/auth";
 import { isAdminRole } from "@/lib/roles";
 import { ensureSeeded } from "@/lib/seed";
-import { runDailyJob } from "@/lib/engine";
+import { runPageExpiryCheck } from "@/lib/engine";
 import { expiryReminderEligible } from "@/lib/expiry-reminder";
 
 export const dynamic = "force-dynamic";
@@ -33,8 +33,8 @@ export async function GET(req: Request) {
     if (status) conds.push(eq(rentals.status, status));
     if(targetPayment!==null)conds.push(sql`exists(select 1 from ${payments} where ${payments.id}=${Number(targetPayment)} and ${payments.rentalId}=${rentals.id})`);
 
-    const [, rows, plats] = await Promise.all([
-      runDailyJob({ sendAlerts: false }),
+    await runPageExpiryCheck();
+    const [rows, plats] = await Promise.all([
       db.select({
         id: rentals.id, accountId: rentals.accountId, profileId: rentals.profileId, customerId: rentals.customerId,
         platformId: rentals.platformId, createdBy: rentals.createdBy, rentalType: rentals.rentalType,

@@ -1,13 +1,12 @@
 import { EXPIRY_REMINDER_WINDOW_MS } from "@/lib/expiry-reminder";
 import { after } from "next/server";
-import { withSmartCardLock } from "@/lib/smart-card-guard";
 import { creditBlocked, creditNeedsApproval, groupCreditRows, CREDIT_ORDER_PREFIX } from "@/lib/credit-contract";
 import { db } from "@/db";
 import { accounts, rentals, payments, customers, platforms, users, auditLogs, whatsappLogs, settings, paymentMethods, walletBalances } from "@/db/schema";
 import { and, count, desc, eq, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
 import { requireAdmin, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
-import { runDailyJob } from "@/lib/engine";
+import { runPageExpiryCheck, schedulePageInventoryMaintenance } from "@/lib/engine";
 import { getLastTelegramBackupAt } from "@/lib/backup";
 import { resolveTelegramArchiveConfig, retryConfirmedReceiptArchives } from "@/lib/telegram";
 
@@ -18,7 +17,7 @@ function scheduleArchiveRetry() {
   lastReceiptArchiveRetryAt=Date.now();
   // Retry in the background when an administrator opens the dashboard, not on customer visits.
   after(async()=>{
-    try{await withSmartCardLock(()=>retryConfirmedReceiptArchives(3));}
+    try{await retryConfirmedReceiptArchives(3);}
     catch{lastReceiptArchiveRetryAt=0;}
   });
 }
@@ -56,8 +55,9 @@ export async function GET(req: Request) {
 
     if (view === "dashboard") {
       scheduleArchiveRetry();
-      const [job, accs, allRentals, pays, [custCountRow], allUsers, creditSalesRows] = await Promise.all([
-        runDailyJob({ sendAlerts: false }),
+      const job = await runPageExpiryCheck();
+      schedulePageInventoryMaintenance(after);
+      const [accs, allRentals, pays, [custCountRow], allUsers, creditSalesRows] = await Promise.all([
         db.select({
           id: accounts.id,
           status: accounts.status,

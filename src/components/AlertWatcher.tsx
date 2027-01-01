@@ -10,6 +10,7 @@ import {
   unlockNotifySound,
 } from "@/lib/notify-sound";
 import { registerPwaWorker } from "@/lib/pwa-client";
+import { ALERT_FALLBACK_MS, DATA_CHANGED_EVENT, createRefreshGate, hasPushRegistration, mayPollAlerts, setPushRegistered } from "@/lib/polling-policy";
 
 type AlertItem = {
   id: number;
@@ -52,7 +53,7 @@ const NUDGE_DISMISS_KEY = "mk_push_nudge_dismissed";
 const MAX_TOASTS = 4;
 const MAX_HISTORY = 25;
 const TOAST_MS = 7000;
-const POLL_MS = 15000;
+const POLL_MS = ALERT_FALLBACK_MS;
 
 export default function AlertWatcher() {
   const [toasts, setToasts] = useState<AlertItem[]>([]);
@@ -77,6 +78,7 @@ export default function AlertWatcher() {
   useEffect(() => {
     historyRef.current = history;
   }, [history]);
+  useEffect(() => {setPushRegistered(ready);return ()=>setPushRegistered(false);},[ready]);
 
   const dismissToast = useCallback((id: number) => {
     const t = timers.current.get(id);
@@ -326,7 +328,9 @@ export default function AlertWatcher() {
     } catch {}
 
     const repairPush=()=>{
-      if(typeof window==="undefined"||!("Notification" in window)||Notification.permission!=="granted"||pushSyncInFlight.current)return;
+      if(typeof window==="undefined"||!("Notification" in window))return;
+      if(Notification.permission!=="granted"){setReady(false);setPushRegistered(false);return;}
+      if(navigator.onLine===false||document.visibilityState!=="visible"||pushSyncInFlight.current)return;
       if(Date.now()-lastPushSync.current<10*60*1000)return;
       lastPushSync.current=Date.now();pushSyncInFlight.current=true;
       void ensurePushSubscription(false).then(res=>{if(!res.ok)setReady(false);}).catch(()=>setReady(false)).finally(()=>{pushSyncInFlight.current=false;});
@@ -358,6 +362,8 @@ export default function AlertWatcher() {
       } catch {}
     };
 
+    const pushedIds=new Set<number>();
+    const signalChanged=()=>window.dispatchEvent(new Event(DATA_CHANGED_EVENT));
     const handleFreshAlerts = async (fresh: AlertItem[], latestId?: number) => {
       if (!fresh.length) return;
       after.current = Math.max(...fresh.map((a) => a.id), latestId || 0);
@@ -375,111 +381,58 @@ export default function AlertWatcher() {
           .slice(0, MAX_HISTORY),
       );
       setUnread((u) => Math.min(99, u + fresh.length));
+      if(fresh.some(a=>!pushedIds.has(a.id)))signalChanged();
 
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
         void playNotifySound();
         fresh.forEach(pushToast);
       } else {
-        for (const a of fresh) await showSystemNotification(a);
+        for (const a of fresh) if(!pushedIds.has(a.id))await showSystemNotification(a);
       }
     };
 
-    const tick = async () => {
-      try {
-        const data = await api(`/api/alerts?after=${after.current}`);
-        const rows: AlertItem[] = data.alerts || [];
-        if (!primed.current) {
-          after.current = data.latestId || 0;
-          primed.current = true;
-          setHistory(rows.slice(-MAX_HISTORY).reverse());
-          try {
-            localStorage.setItem(AFTER_KEY, String(after.current));
-            localStorage.setItem(READ_KEY, String(after.current));
-          } catch {}
+    let initialHistoryLoaded=false;
+    const tick=async()=>{
+      try{
+        const data=await api(initialHistoryLoaded?`/api/alerts?after=${after.current}`:"/api/alerts?after=0");
+        const rows:AlertItem[]=data.alerts||[];
+        if(!initialHistoryLoaded){
+          initialHistoryLoaded=true;setHistory(rows.slice(-MAX_HISTORY).reverse());
+          if(!primed.current){
+            after.current=data.latestId||0;primed.current=true;
+            try{localStorage.setItem(AFTER_KEY,String(after.current));if(!localStorage.getItem(READ_KEY))localStorage.setItem(READ_KEY,String(after.current));else setUnread(Math.min(99,rows.filter(a=>a.id>readId).length));}catch{}
+            return;
+          }
+          const fresh=rows.filter(a=>a.id>after.current);
+          if(fresh.length)await handleFreshAlerts(fresh,data.latestId);
+          else setUnread(Math.min(99,rows.filter(a=>a.id>readId).length));
           return;
         }
-        const fresh = rows.filter((a) => a.id > after.current);
-        await handleFreshAlerts(fresh, data.latestId);
-      } catch {}
+        await handleFreshAlerts(rows.filter(a=>a.id>after.current),data.latestId);
+      }catch{}
     };
-
-    // تحميل أولي للسجل + التحقق فوراً من أي تنبيهات جديدة وصلت منذ آخر حفظ
-    (async () => {
-      try {
-        const data = await api("/api/alerts?after=0");
-        const rows: AlertItem[] = data.alerts || [];
-        setHistory(rows.slice(-MAX_HISTORY).reverse());
-
-        if (!primed.current) {
-          after.current = data.latestId || 0;
-          primed.current = true;
-          try {
-            localStorage.setItem(AFTER_KEY, String(after.current));
-            if (!localStorage.getItem(READ_KEY)) {
-              localStorage.setItem(READ_KEY, String(after.current));
-            } else {
-              const unreadBacklog = rows.filter((a) => a.id > readId).length;
-              if (unreadBacklog > 0) setUnread(Math.min(99, unreadBacklog));
-            }
-          } catch {}
-          return;
-        }
-
-        const freshSinceLast = rows.filter((a) => a.id > after.current);
-        if (freshSinceLast.length > 0) {
-          await handleFreshAlerts(freshSinceLast, data.latestId);
-        } else {
-          const unreadBacklog = rows.filter((a) => a.id > readId).length;
-          if (unreadBacklog > 0) setUnread(Math.min(99, unreadBacklog));
-        }
-      } catch {}
-    })();
-
-    const onVis = () => {
-      if (document.visibilityState === "visible") {
-        void clearBadge();
-        repairPush();
-        void tick();
+    const gate=createRefreshGate(tick,reason=>navigator.onLine!==false&&(reason==="event"||reason==="initial"||mayPollAlerts(document.visibilityState==="visible",true,hasPushRegistration())));
+    void gate.run("initial");
+    const onVis=()=>{if(document.visibilityState==="visible"){void clearBadge();repairPush();void gate.run("focus");}};
+    const onFocus=()=>{if(document.visibilityState!=="visible")return;repairPush();void gate.run("focus");};
+    const onPing=()=>{void gate.run("event");};
+    const onSwMsg=(e:MessageEvent)=>{
+      if(e.data?.type==="clear-badge")void clearBadge();
+      if(e.data?.type==="push-received"){
+        const id=Number(e.data.payload?.alertId);
+        if(Number.isSafeInteger(id)&&id>0){pushedIds.add(id);if(pushedIds.size>100)pushedIds.delete(pushedIds.values().next().value!);}
+        signalChanged();void gate.run("event");
       }
+      if(e.data?.type==="navigate"&&e.data?.href)window.location.href=String(e.data.href);
     };
-    const onFocus = () => {
-      repairPush();
-      void tick();
-    };
-    const onPing = () => {
-      void tick();
-    };
-    const onSwMsg = (e: MessageEvent) => {
-      if (e.data?.type === "clear-badge") void clearBadge();
-      if (e.data?.type === "push-received") {
-        void tick();
-        if (typeof document !== "undefined" && document.visibilityState === "visible") {
-          void playNotifySound();
-        }
-      }
-      if (e.data?.type === "navigate" && e.data?.href) {
-        window.location.href = String(e.data.href);
-      }
-    };
-
-    document.addEventListener("visibilitychange", onVis);
-    window.addEventListener("focus", onFocus);
-    window.addEventListener("maestro-sync", onPing);
-    window.addEventListener("maestro-alert-ping", onPing);
-    navigator.serviceWorker?.addEventListener("message", onSwMsg);
-
-    const timer = setInterval(() => {
-      void tick();
-    }, POLL_MS);
-
-    return () => {
-      uninstallAudioUnlock();
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVis);
-      window.removeEventListener("focus", onFocus);
-      window.removeEventListener("maestro-sync", onPing);
-      window.removeEventListener("maestro-alert-ping", onPing);
-      navigator.serviceWorker?.removeEventListener("message", onSwMsg);
+    document.addEventListener("visibilitychange",onVis);
+    window.addEventListener("focus",onFocus);window.addEventListener("online",onFocus);window.addEventListener("maestro-alert-ping",onPing);
+    navigator.serviceWorker?.addEventListener("message",onSwMsg);
+    const timer=setInterval(()=>{void gate.run("poll");},POLL_MS);
+    return ()=>{
+      uninstallAudioUnlock();clearInterval(timer);gate.dispose();
+      document.removeEventListener("visibilitychange",onVis);window.removeEventListener("focus",onFocus);window.removeEventListener("online",onFocus);window.removeEventListener("maestro-alert-ping",onPing);
+      navigator.serviceWorker?.removeEventListener("message",onSwMsg);
       timers.current.forEach((t) => clearTimeout(t));
       timers.current.clear();
     };

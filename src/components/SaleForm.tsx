@@ -10,6 +10,7 @@ import {
 import { api, cachedApi, fileToDataUrl, fmtDate, daysLeft, openWhatsApp, openSubscriptionWhatsApp, fetchMe, getCached, getCachedMe, invalidateCache, formatSeatsCount, subscribeMe, updateCachedMe } from "@/lib/client";
 import { Badge, CopyBtn, PlatformLogo, Spinner, rentalBadge } from "@/components/ui";
 import { normalizeDeliveryMode } from "@/lib/delivery";
+import { useAutoRefresh } from "@/lib/useAutoRefresh";
 
 type Meta = any;
 
@@ -96,24 +97,12 @@ export default function SaleForm() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => {
-    const unsub = subscribeMe((u) => {
-      if (u) setMe(u);
-    });
-    const onSync = async () => {
-      const [m, u] = await Promise.all([
-        cachedApi("/api/meta", undefined, { force: true }).catch(() => null),
-        fetchMe(true).catch(() => null)
-      ]);
-      if (m) setMeta(m);
-      if (u) setMe(u);
-    };
-    window.addEventListener("maestro-sync", onSync);
-    return () => {
-      unsub();
-      window.removeEventListener("maestro-sync", onSync);
-    };
-  }, []);
+  useEffect(()=>subscribeMe(u=>setMe(u)),[]);
+  // Shell owns wallet/profile refresh; meta only needs the common page scheduler.
+  useAutoRefresh(async()=>{
+    const m=await cachedApi("/api/meta",undefined,{force:true}).catch(()=>null);
+    if(m)setMeta(m);
+  });
 
   useEffect(() => {
     let clean = phone.replace(/\D/g, "");

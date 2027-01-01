@@ -1,4 +1,6 @@
+import { after } from "next/server";
 import { RECEIPT_EVIDENCE_PREFIX } from "@/lib/receipt-validation";
+import { hasUnarchivedConfirmedReceipt } from "@/lib/receipt-archive-attempt";
 import { creditNeedsApproval, firstInstallmentRef, isFirstInstallment } from "@/lib/credit-contract";
 import { smartCardEnabled } from "@/lib/smart-card-client";
 import { withSmartCardLock, revokeCard, revokeCardsForAccount, revokeCardsForCustomer, revokeCardsForProfile } from "@/lib/smart-card-guard";
@@ -18,10 +20,23 @@ import { refundToWallet } from "@/lib/wallet";
 import { isAdminRole } from "@/lib/roles";
 import { buildWhatsAppMessage, buildReplacementMessage } from "@/lib/whatsapp";
 import { deleteReceiptFromStorage, downloadReceiptFromStorage, isStorageRef } from "@/lib/supabase-storage";
-import { archivePaymentReceiptToTelegram, retryConfirmedReceiptArchives, TELEGRAM_ARCHIVED_MARKER } from "@/lib/telegram";
+import { archivePaymentReceiptToTelegram, retryConfirmedReceiptArchives, receiptArchiveReviewRequired, TELEGRAM_ARCHIVED_MARKER } from "@/lib/telegram";
 import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
 
 export const dynamic = "force-dynamic";
+
+// The confirmed payment itself is the durable queue. A failed or interrupted
+// after() callback leaves the reference for the existing dashboard/daily retry.
+function scheduleReceiptArchives(ids:number[],confirmedBy:string){
+  if(!ids.length)return;
+  try{
+    after(async()=>{
+      for(const id of ids.slice(0,5)){
+        try{await archivePaymentReceiptToTelegram(id,confirmedBy);}catch{}
+      }
+    });
+  }catch{/* The existing retry will pick up the confirmed receipt. */}
+}
 
 async function postImpl(req: Request) {
   try {
@@ -95,9 +110,9 @@ async function postImpl(req: Request) {
       if (isStorageRef(pay.receiptImageData)) {
         const dl = await downloadReceiptFromStorage(pay.receiptImageData!);
         if (!dl) return jsonError("تعذر جلب صورة السند من التخزين السحابي المؤقت", 404);
-        return Response.json({ image: dl.dataUrl });
+        return Response.json({ image: dl.dataUrl, archiveReviewRequired:pay.status==="CONFIRMED"&&await receiptArchiveReviewRequired(pay.id).catch(()=>false) });
       }
-      return Response.json({ image: pay.receiptImageData });
+      return Response.json({ image: pay.receiptImageData, archiveReviewRequired:pay.status==="CONFIRMED"&&await receiptArchiveReviewRequired(pay.id).catch(()=>false) });
     }
 
     // ---------- Mark all inbox as read & reset badge ----------
@@ -160,8 +175,10 @@ async function postImpl(req: Request) {
         }
       }
 
-      // أرشفة صورة السند تلقائياً في قناة تيليجرام وحذفها فوراً من Supabase Storage
-      const archiveRes = await archivePaymentReceiptToTelegram(pay.id, user.displayName || user.username);
+      // Telegram and temporary-storage I/O must not delay financial approval.
+      // Confirmed payments with an image remain eligible for a bounded retry.
+      const receiptArchiveQueued=Boolean(pay.receiptImageData&&pay.receiptImageData!==TELEGRAM_ARCHIVED_MARKER);
+      if(receiptArchiveQueued)scheduleReceiptArchives([pay.id],user.displayName||user.username);
 
       if (rental) {
         await notifyAdmin({
@@ -181,9 +198,9 @@ async function postImpl(req: Request) {
         pay.id,
         pay.isCredit
           ? `تأكيد سداد بيع آجل ${pay.transactionRef} — تحوّل إلى مدفوعة ومؤكدة وقُيِّد في الحسابات النهائية`
-          : `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${archiveRes.archived ? " (تمت الأرشفة في تيليجرام وحذف النسخة المؤقتة)" : ""}`
+          : `تأكيد سند ${pay.transactionRef} — تبدأ مدة الاشتراك من اليوم${receiptArchiveQueued ? " (أرشفة السند في الخلفية)" : ""}`
       );
-      return Response.json({ ok: true, receiptArchived: archiveRes.archived });
+      return Response.json({ ok: true, receiptArchived: pay.receiptImageData===TELEGRAM_ARCHIVED_MARKER, receiptArchiveQueued });
     }
 
     // ---------- Reject payment: rollback rental ----------
@@ -191,6 +208,7 @@ async function postImpl(req: Request) {
       const reason = String(b.reason || "سند غير مقبول");
       const [pay] = await db.select().from(payments).where(eq(payments.id, Number(b.paymentId))).limit(1);
       if (!pay) return jsonError("سند غير موجود", 404);
+      if(hasUnarchivedConfirmedReceipt(pay))return jsonError("السند المعتمد ما زال بانتظار تأكيد الأرشفة؛ احتفظ بالصورة وراجع تيليجرام أولاً.",409);
       if (pay.isCredit && (!isAdminRole(user.role) || !creditNeedsApproval(pay) || isFirstInstallment(pay))) {
         return jsonError("رفض البيع الآجل غير المعتمد من المدير فقط. للعمليات المعتمدة راجع الاشتراك والمستحقات.", 409);
       }
@@ -483,6 +501,7 @@ async function postImpl(req: Request) {
 
         // Capture the receipt refs before deletion, but do not delete objects before the database commits.
         const linkedPays = await tx.select({ id: payments.id, amount: payments.amount, status: payments.status, receiptImageData: payments.receiptImageData }).from(payments).where(eq(payments.rentalId, rentalId));
+        if(linkedPays.some(hasUnarchivedConfirmedReceipt))throw jsonError("لا يمكن الحذف النهائي قبل تأكيد أرشفة صور السندات المعتمدة في تيليجرام.",409);
 
         // Keep the complete wallet ledger and leave balances untouched. The FK is nullable;
         // clear only the link to the deleted rental and record the original rent ID in the audit log.
@@ -637,9 +656,7 @@ async function postImpl(req: Request) {
         .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING"), eq(payments.isCredit,false)));
       await db.update(payments).set({ status: "CONFIRMED", reviewedBy: user.id, reviewedAt: now, rejectionReason: null })
         .where(and(eq(payments.rentalId, rental.id), eq(payments.status, "PENDING"), eq(payments.isCredit,false)));
-      for (const pp of pendingPays) {
-        await archivePaymentReceiptToTelegram(pp.id, user.displayName || user.username).catch(() => {});
-      }
+      scheduleReceiptArchives(pendingPays.map(pp=>pp.id),user.displayName||user.username);
 
       const [cust] = await db.select().from(customers).where(eq(customers.id, rental.customerId)).limit(1);
       const [plat] = await db.select().from(platforms).where(eq(platforms.id, rental.platformId)).limit(1);
@@ -906,7 +923,7 @@ async function postImpl(req: Request) {
     // ---------- Run daily job manually ----------
     if (action === "runDailyJob") {
       const result = await runDailyJob({ sendAlerts: true });
-      const receiptsArchived=isAdminRole(user.role)?await withSmartCardLock(()=>retryConfirmedReceiptArchives()).catch(()=>0):0;
+      const receiptsArchived=isAdminRole(user.role)?await retryConfirmedReceiptArchives().catch(()=>0):0;
       await audit(user, "DAILY_JOB", "system", null, `تشغيل المهمة اليومية: انتهى ${result.endedCount}، تنبيهات ${result.alertsSent}`);
       return Response.json({ ok: true, ...result,receiptsArchived });
     }

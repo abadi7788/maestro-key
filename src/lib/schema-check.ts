@@ -476,18 +476,27 @@ export async function ensureSchemaOnPool(
       // Version 6 only adds nullable Trash timestamps. Existing version-5 databases
       // must not rerun historical inventory status backfills on every release.
       let installedVersion: number | null = null;
+      let fastState: { customers_deleted_at?: boolean; rentals_deleted_at?: boolean; queue_exists?: boolean } | undefined;
       try {
         const fastCheck = await targetPool.query(
-          `SELECT version FROM _schema_meta WHERE version IN ($1, $2) ORDER BY version DESC LIMIT 1`,
+          `SELECT version,
+            EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('public.customers') AND attname='deleted_at' AND attnum>0 AND NOT attisdropped) AS customers_deleted_at,
+            EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('public.rentals') AND attname='deleted_at' AND attnum>0 AND NOT attisdropped) AS rentals_deleted_at,
+            to_regclass('public._ha_sync_queue') IS NOT NULL AS queue_exists
+          FROM public._schema_meta WHERE version IN ($1, $2) ORDER BY version DESC LIMIT 1`,
           [SCHEMA_META_VERSION, SCHEMA_META_VERSION - 1]
         );
-        if (fastCheck.rows?.length) installedVersion = Number(fastCheck.rows[0].version);
+        if (fastCheck.rows?.length) {
+          installedVersion = Number(fastCheck.rows[0].version);
+          fastState = fastCheck.rows[0];
+        }
       } catch (err: any) {
         if (err?.code !== "42P01") throw err;
         // An initialized schema may not have a meta table yet.
       }
       if (installedVersion !== null) {
         for (const table of ["customers", "rentals"] as const) {
+          if (fastState?.[table === "customers" ? "customers_deleted_at" : "rentals_deleted_at"] === true) continue;
           try {
             await targetPool.query(`SELECT deleted_at FROM public."${table}" LIMIT 0`);
           } catch (err: any) {
@@ -501,7 +510,7 @@ export async function ensureSchemaOnPool(
             [SCHEMA_META_VERSION]
           );
         }
-        await targetPool.query(HA_QUEUE_DDL).catch(() => {});
+        if (fastState?.queue_exists !== true) await targetPool.query(HA_QUEUE_DDL).catch(() => {});
         await targetPool.query(
           `UPDATE _ha_sync_queue SET synced = TRUE WHERE synced = FALSE AND sql_text ~ '\\$[0-9]+' AND (params_json IS NULL OR params_json = '' OR params_json = '[]')`
         ).catch(() => {});

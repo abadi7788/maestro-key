@@ -92,12 +92,13 @@ export function Modal({ open, onClose, title, children, wide }: { open: boolean;
 }
 
 export function ReceiptButton({ paymentId, refText, autoOpen=false }: { paymentId: number; refText?: string; autoOpen?: boolean }) {
-  const [open, setOpen] = useState(false); const [img, setImg] = useState(""); const [loading, setLoading] = useState(false); const [err, setErr] = useState(""); const [archivedMsg, setArchivedMsg] = useState("");
+  const [open, setOpen] = useState(false); const [img, setImg] = useState(""); const [loading, setLoading] = useState(false); const [err, setErr] = useState(""); const [archivedMsg, setArchivedMsg] = useState(""); const [archiveReview,setArchiveReview]=useState(false);
   const openedAutomatically=useRef(false);
   const show=useCallback(async()=>{
-    setOpen(true);setLoading(true);setErr("");setArchivedMsg("");setImg("");
+    setOpen(true);setLoading(true);setErr("");setArchivedMsg("");setImg("");setArchiveReview(false);
     try{
       const d=await api("/api/actions",{method:"POST",body:JSON.stringify({action:"receipt",paymentId})});
+      setArchiveReview(Boolean(d.archiveReviewRequired));
       if(d.archived)setArchivedMsg(d.message||"تمت أرشفة السند في قناة تيليجرام وحذفه من التخزين.");
       else if(d.image)setImg(d.image);
       else setErr("لا توجد صورة مرفقة");
@@ -116,6 +117,7 @@ export function ReceiptButton({ paymentId, refText, autoOpen=false }: { paymentI
             <p className="mt-2 text-xs font-semibold text-slate-400">يمكنك مراجعة صورة السند مباشرة داخل قناة أرشيف تيليجرام الخاصة بالمتجر.</p>
           </div>
         ) : err ? <p className="py-8 text-center font-bold text-red-600">{err}</p> : img ? <img src={img} alt="سند دفع" className="mx-auto max-h-[70dvh] w-auto rounded-xl border" /> : null}
+        {archiveReview&&<p className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-300">لم يتأكد وصول الأرشفة إلى تيليجرام. الصورة محفوظة؛ تحقق من السند #{paymentId} في قناة الأرشيف قبل أي إعادة إرسال.</p>}
         <p className="mt-3 text-center text-xs text-slate-400">صورة حساسة — تُعرض للمدير فقط عند الطلب ويُسجَّل عرضها في سجل التدقيق.</p>
       </Modal>
     </>

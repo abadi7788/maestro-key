@@ -1,5 +1,10 @@
 import {safeCustomerMessage} from "./smart-card-contract";
 import {askCardNotice} from "./card-notice";
+import { DATA_CHANGED_EVENT } from "./polling-policy";
+let dataRevision = 0;
+let cacheGeneration = 0;
+let meRevision = 0;
+const inflightRevisions = new Map<string, number>();
 export async function api<T = any>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     cache: "no-store",
@@ -9,17 +14,16 @@ export async function api<T = any>(url: string, opts?: RequestInit): Promise<T> 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error || "حدث خطأ"), { status: res.status, data });
   if (typeof window !== "undefined" && opts?.method && opts.method.toUpperCase() !== "GET") {
-    if (!url.startsWith("/api/alerts") && !url.startsWith("/api/push")) {
-      try {
-        window.dispatchEvent(new Event("maestro-alert-ping"));
-      } catch {}
+    const appMutation = !url.startsWith("/api/alerts") && !url.startsWith("/api/push") && !url.startsWith("/api/auth");
+    let readOnlyAction=false;
+    if(url.startsWith("/api/actions")&&typeof opts.body==="string"){
+      try{readOnlyAction=["receipt","revealPassword"].includes(JSON.parse(opts.body).action);}catch{}
     }
-    if (
-      url.startsWith("/api/sales") ||
-      url.startsWith("/api/manage") ||
-      url.startsWith("/api/actions")
-    ) {
-      void fetchMe(true).catch(() => null);
+    if(appMutation&&!readOnlyAction){
+      dataRevision++;
+      if(url.startsWith("/api/sales")||url.startsWith("/api/manage")||url.startsWith("/api/actions")||url.startsWith("/api/debts"))meRevision++;
+      try{window.dispatchEvent(new Event("maestro-alert-ping"));window.dispatchEvent(new Event(DATA_CHANGED_EVENT));}catch{}
+      if(url.startsWith("/api/sales")||url.startsWith("/api/manage")||url.startsWith("/api/actions"))void fetchMe(true).catch(()=>null);
     }
   }
   return data as T;
@@ -135,6 +139,8 @@ export function invalidateCache(prefix?: string): void {
 export function clearClientCache(): void {
   memCache.clear();
   inFlight.clear();
+  inflightRevisions.clear();
+  cacheGeneration++;dataRevision++;meRevision++;
   if (!canUseStorage()) return;
   try {
     const toRemove: string[] = [];
@@ -168,20 +174,25 @@ export async function cachedApi<T = any>(
   }
 
   let req = inFlight.get(url);
-  if (!req) {
-    req = api<T>(url)
-      .then((fresh) => {
-        setCached(url, fresh);
-        return fresh;
-      })
-      .finally(() => {
-        inFlight.delete(url);
-      });
-    inFlight.set(url, req);
+  const revision=dataRevision,generation=cacheGeneration;
+  if(req&&inflightRevisions.get(url)!==revision){
+    try{await req;}catch{}
+    if(generation!==cacheGeneration)throw new Error("تم تغيير الجلسة");
+    return cachedApi<T>(url,onData,{...opts,force:true});
   }
-
-  const fresh = await req;
-  if (onData) onData(fresh, false);
+  if(!req){
+    req=api<T>(url).then(fresh=>{
+      if(revision===dataRevision&&inFlight.get(url)===req)setCached(url,fresh);
+      return fresh;
+    }).finally(()=>{
+      if(inFlight.get(url)===req){inFlight.delete(url);inflightRevisions.delete(url);}
+    });
+    inFlight.set(url,req);inflightRevisions.set(url,revision);
+  }
+  const fresh=await req;
+  if(generation!==cacheGeneration)throw new Error("تم تغيير الجلسة");
+  if(revision!==dataRevision)return cachedApi<T>(url,onData,{...opts,force:true});
+  if(onData)onData(fresh,false);
   return fresh;
 }
 
@@ -216,40 +227,35 @@ export function getCachedMe(): Me | null {
   return getCached<Me>("/api/auth", 15 * 60 * 1000);
 }
 
-export async function fetchMe(force = false): Promise<Me | null> {
-  const entry = memCache.get("/api/auth");
-  if (!force && entry && Date.now() - entry.ts < 8_000) {
-    return entry.data as Me;
+/** Strict verification shares the same GET with concurrent profile/wallet refreshes. */
+export async function verifyMe():Promise<Me>{
+  const key="__me_fetch__",revision=meRevision,generation=cacheGeneration;
+  let req=inFlight.get(key) as Promise<Me>|undefined;
+  if(req&&inflightRevisions.get(key)!==revision){
+    try{await req;}catch{}
+    if(generation!==cacheGeneration)throw new Error("تم تغيير الجلسة");
+    return verifyMe();
   }
-  const key = "__me_fetch__";
-  if (force) {
-    inFlight.delete(key);
+  if(!req){
+    req=api<{user?:Me|null}>("/api/auth").then(response=>{
+      const user=response.user;
+      if(!user)throw new Error("تعذر التحقق من الجلسة");
+      if(revision===meRevision&&inFlight.get(key)===req)broadcastMeUpdate(user);
+      return user;
+    }).finally(()=>{
+      if(inFlight.get(key)===req){inFlight.delete(key);inflightRevisions.delete(key);}
+    });
+    inFlight.set(key,req);inflightRevisions.set(key,revision);
   }
-  let req = inFlight.get(key);
-  if (!req) {
-    req = fetch("/api/auth", {
-      cache: "no-store",
-      headers: {
-        "content-type": "application/json",
-        "cache-control": "no-cache",
-      },
-    })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        const d = (await res.json().catch(() => null)) as { user?: Me | null } | null;
-        const u = d?.user ?? null;
-        if (u) broadcastMeUpdate(u);
-        return u;
-      })
-      .catch(() => null)
-      .finally(() => {
-        if (inFlight.get(key) === req) {
-          inFlight.delete(key);
-        }
-      });
-    inFlight.set(key, req);
-  }
-  return req;
+  const user=await req;
+  if(generation!==cacheGeneration)throw new Error("تم تغيير الجلسة");
+  if(revision!==meRevision)return verifyMe();
+  return user;
+}
+export async function fetchMe(force=false):Promise<Me|null>{
+  const entry=memCache.get("/api/auth");
+  if(!force&&entry&&Date.now()-entry.ts<8000)return entry.data as Me;
+  return verifyMe().catch(()=>null);
 }
 
 export function formatSeatsCount(n: number, withAvailable = false): string {

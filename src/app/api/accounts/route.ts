@@ -1,3 +1,4 @@
+import { after } from "next/server";
 import { requireSmartCardProof } from "@/lib/smart-card-auth";
 import { getOtpFlags, saveOtp, safeOtpLink } from "@/lib/smart-card-otp";
 import { smartCardEnabled } from "@/lib/smart-card-client";
@@ -8,7 +9,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { requireAdmin, audit, jsonError } from "@/lib/auth";
 import { ensureSeeded } from "@/lib/seed";
 import { encryptText } from "@/lib/crypto";
-import { refreshAccountStatus, runDailyJob } from "@/lib/engine";
+import { refreshAccountStatus, runPageExpiryCheck, schedulePageInventoryMaintenance } from "@/lib/engine";
 import { normalizeAccountDelivery, ACCOUNT_DELIVERY_LABELS } from "@/lib/delivery";
 import { notifyAdmin } from "@/lib/notify";
 import { triggerAutoTelegramBackupIfDue } from "@/lib/backup";
@@ -21,9 +22,9 @@ export async function GET(req: Request) {
     await requireAdmin();
     const trash = new URL(req.url).searchParams.get("trash") === "1";
 
-    const [, rows] = await Promise.all([
-      runDailyJob({ sendAlerts: false }),
-      db.select({
+    await runPageExpiryCheck();
+    if (!trash) schedulePageInventoryMaintenance(after);
+    const rows = await db.select({
         id: accounts.id, platformId: accounts.platformId, type: accounts.type, maxProfiles: accounts.maxProfiles,
         deliveryKind: accounts.deliveryKind,
         email: accounts.email, pin: accounts.pin, expiryDate: accounts.expiryDate, status: accounts.status,
@@ -33,8 +34,7 @@ export async function GET(req: Request) {
         isDeleted: accounts.isDeleted, deletedAt: accounts.deletedAt, deletedReason: accounts.deletedReason,
         createdAt: accounts.createdAt, platformName: platforms.name, platformColor: platforms.color, platformShort: platforms.shortName, platformImage: platforms.imageUrl,
       }).from(accounts).innerJoin(platforms, eq(accounts.platformId, platforms.id))
-        .where(eq(accounts.isDeleted, trash)).orderBy(desc(accounts.createdAt)),
-    ]);
+        .where(eq(accounts.isDeleted, trash)).orderBy(desc(accounts.createdAt));
 
     const ids = rows.map((r) => r.id);
     const otpFlags = await getOtpFlags(ids);

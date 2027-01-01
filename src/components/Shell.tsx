@@ -10,6 +10,8 @@ import {
 
 import {
   api,
+  cachedApi,
+  verifyMe,
   avatarFileToDataUrl,
   broadcastMeUpdate,
   clearClientCache,
@@ -25,6 +27,7 @@ import BrandLogo from "@/components/BrandLogo";
 import AlertWatcher from "@/components/AlertWatcher";
 import CardNoticeDialog from "@/components/CardNoticeDialog";
 import StartupScreen from "@/components/StartupScreen";
+import { useAutoRefresh } from "@/lib/useAutoRefresh";
 
 type NavItem = { href: string; label: string; icon: ReactNode; adminOnly?: boolean; staffOnly?: boolean; mobile?: boolean };
 
@@ -184,13 +187,11 @@ export default function Shell({ children }: { children: ReactNode }) {
       try{
         // Only a genuine authentication rejection is a reason to log out.
         // A lost connection/temporary backend error leaves the session intact.
-        const result=await api<{user:Me}>("/api/auth");
+        const u=await verifyMe();
         if(cancelled)return;
-        const u=result.user;
-        if(!u)throw new Error("تعذر التحقق من الجلسة");
-        broadcastMeUpdate(u);setMe(u);setLoading(false);
+        setMe(u);setLoading(false);
         if(isAdminRole(u.role)&&pathname!=="/inbox"){
-          try{const badge=await api<{inboxCount:number}>(BADGE_URL);
+          try{const badge=await cachedApi<{inboxCount:number}>(BADGE_URL,undefined,{force:true});
             if(!cancelled){const cnt=badge?.inboxCount??0;setCached(BADGE_URL,{inboxCount:cnt});setInboxCount(cnt);}
           }catch{}
         }
@@ -198,7 +199,7 @@ export default function Shell({ children }: { children: ReactNode }) {
         if(cancelled)return;
         if(e?.status===401||e?.status===403){
           clearClientCache();router.replace("/login?next="+encodeURIComponent(window.location.pathname+window.location.search));
-        }else retry=setTimeout(()=>void checkSession(),8000);
+        }else if(navigator.onLine!==false)retry=setTimeout(()=>void checkSession(),8000);
       }finally{checking=false;}
     }
     void checkSession();
@@ -224,41 +225,19 @@ export default function Shell({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("maestro-inbox-read", handleInboxRead);
   }, [pathname]);
 
-  // مزامنة دورية + عند عودة التركيز للتطبيق لضمان تطابق رصيد المحفظة والملف الشخصي دائماً
-  useEffect(() => {
-    if (!me) return;
-    const tick = async () => {
-      void fetchMe(true).catch(() => null);
-      if (isAdminRole(me.role)) {
-        if (pathname === "/inbox") {
-          setInboxCount(0);
-        } else {
-          try {
-            const badge = await api<{ inboxCount: number }>(BADGE_URL);
-            const cnt = badge?.inboxCount ?? 0;
-            setCached(BADGE_URL, { inboxCount: cnt });
-            setInboxCount(cnt);
-          } catch {}
-        }
-      }
-      try { window.dispatchEvent(new Event("maestro-sync")); } catch {}
-    };
-    const onFocusOrVis = () => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        void fetchMe(true).catch(() => null);
-      }
-    };
-    window.addEventListener("focus", onFocusOrVis);
-    document.addEventListener("visibilitychange", onFocusOrVis);
-    const t = setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") void tick();
-    }, 25000);
-    return () => {
-      clearInterval(t);
-      window.removeEventListener("focus", onFocusOrVis);
-      document.removeEventListener("visibilitychange", onFocusOrVis);
-    };
-  }, [me?.id, me?.role, pathname]);
+  // One foreground scheduler for profile and badge; do not trigger another alerts poll.
+  useAutoRefresh(async()=>{
+    if(!me)return;
+    const session=fetchMe(true).catch(()=>null);
+    if(isAdminRole(me.role)){
+      if(pathname==="/inbox")setInboxCount(0);
+      else try{
+        const badge=await cachedApi<{inboxCount:number}>(BADGE_URL,undefined,{force:true});
+        setInboxCount(badge?.inboxCount??0);
+      }catch{}
+    }
+    await session;
+  });
 
   if (loading) return <StartupScreen />;
   if (!me) return null;
