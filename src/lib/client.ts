@@ -1,3 +1,4 @@
+import {safeCustomerMessage} from "./smart-card-contract";
 import {askCardNotice} from "./card-notice";
 export async function api<T = any>(url: string, opts?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -287,7 +288,7 @@ export function cleanPhoneForWhatsApp(phone: string): string {
  */
 export function waLink(phone: string, message: string) {
   const p = cleanPhoneForWhatsApp(phone);
-  return `whatsapp://send?phone=${p}&text=${encodeURIComponent(message || "")}`;
+  return `whatsapp://send?phone=${p}&text=${encodeURIComponent(safeCustomerMessage(message || ""))}`;
 }
 
 /** فتح واتساب مباشرة في التطبيق (للأزرار — يتجنب target=_blank). */

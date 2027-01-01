@@ -13,6 +13,20 @@ export function cardAllowed(r: RentalForCard, now = Date.now()): boolean {
   return !r.deletedAt && !r.refundedAt && (r.status === "ACTIVE" || (r.isLifetime && r.status === "COMPLETED"))
     && r.activationStatus !== "PENDING" && (r.isLifetime || (Number.isFinite(r.endDate.getTime()) && r.endDate.getTime() > now));
 }
+// A provider's code-receipt URL stored as a legacy password is internal only.
+export function privateCodeField(service:string,field:string,value:unknown):boolean {
+  if(typeof value!=="string")return false;
+  if(/(?:^|[\s/:])(?:www\.)?code\.ostories\.me(?=$|[/:?#\s])/i.test(value))return true;
+  return field==="password"&&/(netflix|نتفليكس|نتفلكس)/i.test(service)&&/^\s*(?:https?:\/\/|www\.)\S+/i.test(value);
+}
+export function safeCustomerMessage(message:string,service=""):string {
+  const candidate=service||message;
+  return message.split("\n").filter(line=>{
+    if(privateCodeField(candidate,"text",line))return false;
+    const match=line.match(/(?:كلمة المرور|كلمة السر|password)\s*[:：]\s*(.*)/i);
+    return !match||!privateCodeField(candidate,"password",match[1]);
+  }).join("\n");
+}
 export function projectCard(r: RentalForCard, delivery: Delivery, needsCode = false) {
   if (!cardAllowed(r)) throw new Error("الاشتراك غير متاح للمشاركة");
   const customer = delivery.customerName?.trim(), service = delivery.platformName?.trim();
@@ -27,7 +41,7 @@ export function projectCard(r: RentalForCard, delivery: Delivery, needsCode = fa
     kind, customer, service, number: String(r.id), durationDays: r.durationDays,
     lifetime: r.isLifetime, needsCode,
   };
-  const put = (k: string, v?: string) => { if (typeof v === "string" && v.trim()) b[k] = v.trim(); };
+  const put = (k: string, v?: string) => { if(privateCodeField(service,k,v)){b.needsCode=true;return;} if (typeof v === "string" && v.trim()) b[k] = v.trim(); };
   switch (kind) {
     case "FULL": put("email",delivery.email); put("password",delivery.password); break;
     case "PROFILE": put("email",delivery.email); put("password",delivery.password); put("profile",delivery.profileLabel); put("pin",delivery.pin); break;

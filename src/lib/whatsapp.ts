@@ -1,5 +1,6 @@
 import { getSetting } from "./engine";
 import { renderTemplate, formatDate } from "./constants";
+import {privateCodeField,safeCustomerMessage} from "./smart-card-contract";
 
 export interface MessagePayload {
   customerName: string;
@@ -40,19 +41,22 @@ export async function buildWhatsAppMessage(payload: MessagePayload): Promise<str
     accountType = "PROFILE",
     accountDeliveryKind = "CREDENTIALS",
     email,
-    password,
+    password: rawPassword,
     profileName,
     profileNo,
     pin,
-    link,
+    link: rawLink,
     licenseKey,
-    note,
+    note: rawNote,
     endDate,
     isLifetime,
     days = 30,
     templateType = "SALE",
   } = payload;
 
+  const password=privateCodeField(platformName,"password",rawPassword)?"":rawPassword;
+  const link=privateCodeField(platformName,"activationLink",rawLink)?"":rawLink;
+  const note=privateCodeField(platformName,"note",rawNote)?"":rawNote;
   const isFull = accountType === "FULL";
   const isKey = accountDeliveryKind === "LICENSE_KEY";
   
@@ -140,7 +144,7 @@ export async function buildWhatsAppMessage(payload: MessagePayload): Promise<str
       .replace(/الرمز السري:\s*\{\{profile\}\}/g, "👑 نوع الاشتراك: حساب كامل خاص");
   }
 
-  return renderTemplate(template, {
+  return safeCustomerMessage(renderTemplate(template, {
     name: customerName || "العميل",
     platform: platformName,
     email: email || "",
@@ -155,7 +159,7 @@ export async function buildWhatsAppMessage(payload: MessagePayload): Promise<str
     end_date: endLabel,
     days: String(days || ""),
     note: note || "",
-  });
+  }),platformName);
 }
 
 /**
@@ -177,7 +181,7 @@ export async function buildReplacementMessage(payload: MessagePayload & { reason
   } else {
     const lines = [];
     if (payload.email) lines.push(`📧 الإيميل: ${payload.email}`);
-    if (payload.password) lines.push(`🔑 كلمة المرور: ${payload.password}`);
+    if (payload.password && !privateCodeField(payload.platformName,"password",payload.password)) lines.push(`🔑 كلمة المرور: ${payload.password}`);
     if (!isFull) {
       const prof = payload.profileName || (payload.profileNo ? `بروفايل ${payload.profileNo}` : "بروفايلك الخاص");
       lines.push(`👤 البروفايل: ${prof}`);
@@ -190,7 +194,7 @@ export async function buildReplacementMessage(payload: MessagePayload & { reason
     creds = lines.join("\n");
   }
 
-  return `مرحباً ${payload.customerName} 🌸
+  return safeCustomerMessage(`مرحباً ${payload.customerName} 🌸
 نعتذر منك بشدة عن أي توقف أو إزعاج في الخدمة 🙏
 تم تعويضك ببيانات اشتراك جديدة فوراً لـ *${payload.platformName}*:
 
@@ -198,5 +202,5 @@ ${creds}
 
 ⏳ الصلاحية حتى: ${endLabel}
 
-✨ نحن دائماً في خدمتك ونتمنى لك تجربة ممتعة ومميزة!`;
+✨ نحن دائماً في خدمتك ونتمنى لك تجربة ممتعة ومميزة!`,payload.platformName);
 }

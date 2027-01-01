@@ -10,6 +10,7 @@ import { formatDate, renderTemplate } from "@/lib/constants";
 import { getSetting } from "@/lib/engine";
 import { normalizeDeliveryMode } from "@/lib/delivery";
 import { buildWhatsAppMessage } from "@/lib/whatsapp";
+import { safeCustomerMessage } from "@/lib/smart-card-contract";
 
 export const dynamic = "force-dynamic";
 
@@ -69,7 +70,7 @@ export async function GET(req: Request) {
         profileLabel: "", pin: "", link: rental.manualLink || "", licenseKey: mCode || "",
         note: rental.manualNote || "", accountType: "MANUAL",
         customerName: cust?.name || "", customerPhone: cust?.phone || "",
-        platformName: plat?.name || "", whatsappMessage: message,
+        platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
       });
     }
 
@@ -96,7 +97,7 @@ export async function GET(req: Request) {
           email: "", password: "", profileLabel: "", pin: "", link: rental.activatedLink || "",
           note: rental.activatedNote || "", accountType: "LINK_ONLY",
           customerName: cust?.name || "", customerPhone: cust?.phone || "",
-          platformName: plat?.name || "", whatsappMessage: message,
+          platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
         });
       }
       if (mode === "ON_DEMAND_EMAIL") {
@@ -115,7 +116,7 @@ export async function GET(req: Request) {
           note: rental.activatedNote || "", accountType: "ON_DEMAND_EMAIL",
           activatedOnEmail: rental.customerEmail || "",
           customerName: cust?.name || "", customerPhone: cust?.phone || "",
-          platformName: plat?.name || "", whatsappMessage: message,
+          platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
         });
       }
       // وضع قديم/عام: أعرض أي بيانات تفعيل محفوظة
@@ -142,7 +143,7 @@ export async function GET(req: Request) {
         profileLabel: "", pin: rental.activatedPin || "", link: rental.activatedLink || "",
         note: rental.activatedNote || "", accountType: "ON_DEMAND",
         customerName: cust?.name || "", customerPhone: cust?.phone || "",
-        platformName: plat?.name || "", whatsappMessage: message,
+        platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
       });
     }
 
@@ -176,7 +177,7 @@ export async function GET(req: Request) {
         email: "", password: "", profileLabel: "🔗 رابط دعوة", pin: "", link: acc.inviteLink || "", licenseKey: "", note: "",
         accountType: acc.type, accountDeliveryKind: accKind,
         customerName: cust?.name || "", customerPhone: cust?.phone || "",
-        platformName: plat?.name || "", whatsappMessage: message,
+        platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
       });
     }
     if (accKind === "LICENSE_KEY") {
@@ -194,7 +195,7 @@ export async function GET(req: Request) {
         email: "", password: "", profileLabel: "🎟️ كود ترخيص", pin: "", link: "", licenseKey: code, note: "",
         accountType: acc.type, accountDeliveryKind: accKind,
         customerName: cust?.name || "", customerPhone: cust?.phone || "",
-        platformName: plat?.name || "", whatsappMessage: message,
+        platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
       });
     }
 
@@ -228,7 +229,7 @@ export async function GET(req: Request) {
       link: "", licenseKey: "", note: "",
       accountType: acc.type, accountDeliveryKind: accKind,
       customerName: cust?.name || "", customerPhone: cust?.phone || "",
-      platformName: plat?.name || "", whatsappMessage: message,
+      platformName: plat?.name || "", whatsappMessage: safeCustomerMessage(message,plat?.name || ""),
     });
   } catch (e) {
     if (e instanceof Response) return e;

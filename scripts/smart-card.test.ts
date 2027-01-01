@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardAllowed, projectCard, smartCardMessage, sameRenewalFromAudit } from "../src/lib/smart-card-contract";
+import { cardAllowed, projectCard, smartCardMessage, sameRenewalFromAudit, safeCustomerMessage } from "../src/lib/smart-card-contract";
 import { readFileSync } from "node:fs";
 const now=Date.now();
 const r={id:4,durationDays:30,isLifetime:false,endDate:new Date(now+86400000),status:"ACTIVE",deletedAt:null,refundedAt:null,activationStatus:"NOT_REQUIRED"};
@@ -22,6 +22,19 @@ test("all seven card modes and field filtering",()=>{
   assert.equal(c.needsCode,true);
  }
  const life=projectCard({...r,isLifetime:true,status:"COMPLETED",durationDays:0,endDate:new Date(0)},d);assert.equal(life.lifetime,true);
+});
+test("private OTP URLs stay in inventory; real passwords and legitimate invitations remain deliverable",()=>{
+ const fake="https://code.ostories.me/?account=synthetic";
+ const privateCard=projectCard(r,{...d,accountType:"PROFILE",password:fake});
+ assert(!("password" in privateCard));assert.equal(privateCard.needsCode,true);assert.equal(privateCard.pin,d.pin);
+ const normal=projectCard(r,{...d,accountType:"PROFILE",password:"normal-password"});
+ assert.equal(normal.password,"normal-password");assert.equal(normal.needsCode,false);
+ const url=projectCard(r,{...d,accountType:"FULL",password:"https://example.invalid/code"});
+ assert(!("password" in url));assert.equal(url.needsCode,true);
+ const invite=projectCard(r,{...d,accountDeliveryKind:"INVITE_LINK",link:"https://example.invalid/invite"});
+ assert.equal(invite.activationLink,"https://example.invalid/invite");
+ assert.equal(safeCustomerMessage("Netflix\n🔑 كلمة المرور: "+fake+"\nتم التفعيل"),"Netflix\nتم التفعيل");
+ assert.equal(safeCustomerMessage("Netflix\n🔑 كلمة المرور: normal-password"),"Netflix\n🔑 كلمة المرور: normal-password");
 });
 test("expired, deleted, refunded, rejected, pending and closed never issue a card",()=>{
  for(const patch of [{endDate:new Date(now-1000)},{deletedAt:new Date()},{refundedAt:new Date()},{status:"REJECTED"},{status:"CLOSED"},{activationStatus:"PENDING"}]){
