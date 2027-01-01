@@ -320,7 +320,7 @@ export default function InboxPage() {
                 <div className="text-[13px] font-semibold text-slate-500">الحساب <span dir="ltr" className="font-mono">{r.accountEmail}</span> — بروفايل {r.profileNo} • انتهى {fmtDate(r.endDate)}</div>
                 <div className="text-xs font-semibold text-slate-400">اذهب للمنصة واحذف بروفايل العميل يدوياً، ثم اضغط الزر. لا تغيّر كلمة المرور — بقية البروفايلات تعمل.</div>
               </div>
-              <button type="button" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName}، انتهى اشتراكك في ${r.platformName}. للتجديد حوّل المبلغ وأرسل السند وسنفعّله فوراً — مايسترو كي`)} className="btn-ghost text-xs"><MessageCircle size={15} className="text-[#1fa855]" /> إشعار العميل</button>
+              <button type="button" onClick={() => openWhatsApp(r.customerPhone, `مرحباً ${r.customerName} 👋\nانتهى اشتراكك في ${r.platformName} لدى متجر مايسترو كي 🔑\nسيتم إزالة البروفايل السابق وبيانات المشاهدة الخاصة به إن وُجدت.\nإذا رغبت بالاشتراك مجدداً، تواصل معنا وسنفعّل لك اشتراكاً جديداً على حساب آخر.\nشكراً لتعاملك معنا ❤️`)} className="btn-ghost text-xs"><MessageCircle size={15} className="text-[#1fa855]" /> إشعار العميل</button>
               <button disabled={busy} onClick={() => act({ action: "freeProfile", rentalId: r.id }, `تم تحرير بروفايل ${r.customerName} وإعادته للبيع`)} className="btn-danger text-xs"><UserMinus size={15} /> تمت إزالة العميل من البروفايل ✓</button>
             </div>
           ))}</div>
